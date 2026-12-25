@@ -1,0 +1,71 @@
+plugins {
+    id "fabric-loom" version "${loom_version}"
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    mavenCentral()
+    maven { name = "Fabric"; url = "https://maven.fabricmc.net/" }
+    maven { name = "ParchmentMC"; url = "https://maven.parchmentmc.org" }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    // 与整合包现有 1.21.11 开发环境保持相同的官方映射 + Parchment 参数名
+    mappings loom.layered {
+        officialMojangMappings()
+        parchment("org.parchmentmc.data:parchment-1.21.11:2025.12.20@zip")
+    }
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+    // Carpet 仅编译期依赖，由整合包在运行时提供；不要打进本模组 jar
+    modCompileOnly files("libs/carpet.jar")
+    // 开发环境 runServer 运行时需要 Carpet；发布 jar 不包含它
+    modLocalRuntime files("libs/carpet.jar")
+}
+
+loom {
+    mods {
+        "carpet_litematica_ai" {
+            sourceSet sourceSets.main
+        }
+    }
+    runs {
+        server {
+            server()
+            ideConfigGenerated = false
+            programArgs "--nogui"
+        }
+    }
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+    options.encoding = "UTF-8"
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+    from("LICENSE") {
+        rename { "${it}_${project.archives_base_name}" }
+    }
+}

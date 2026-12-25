@@ -1,0 +1,151 @@
+package dev.carpetlitematicaai.verify;
+
+import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.ItemResolver;
+import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.FluidState;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 逐层原理图校验：逐方块比较方块 ID 与全部 BlockState 属性。
+ *
+ * <p>对于墙/栅栏/楼梯/红石线这类会被邻居更新自动改写的属性，本层暂时不一致会被归为
+ * SOFT（跨层依赖），允许进入下一层继续；最终验收仍会把它们当作错误并尝试修复。
+ * 这正对应需求中的“仅剩跨层关联项时才放行 Y+1”。</p>
+ */
+public final class LayerVerifier {
+    /** 可以由邻居、流体、红石更新自动推导，或暂态地受尚未建好的层影响的属性。 */
+    public static final Set<String> SOFT_PROPERTIES = Set.of(
+            "waterlogged", "powered", "lit", "open", "extended", "triggered", "in_wall",
+            "shape", "north", "east", "south", "west", "up", "down", "low", "type",
+            "signal_fire", "bottom", "distance", "power", "attached", "instrument", "level",
+            // 作物生长、耕地湿润、树苗生长阶段、草方块积雪：由随机 tick/上方方块自动变化
+            "moisture", "age", "stage", "snowy"
+    );
+
+    private LayerVerifier() {}
+
+    public static List<Mismatch> verifyLayer(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
+                                             int layer, Set<BlockPos> deferredFluids,
+                                             Set<BlockPos> deferredRedstone) {
+        List<Mismatch> result = new ArrayList<>();
+        for (BlockTarget target : schematic.targetsInLayer(layer)) {
+            BlockPos rel = target.relativePos();
+            if (deferredFluids.contains(rel) || deferredRedstone.contains(rel)) continue;
+            Mismatch mismatch = check(level, schematic, anchor, target);
+            if (mismatch != null) result.add(mismatch);
+        }
+        return result;
+    }
+
+    public static List<Mismatch> verifyAll(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
+                                           Set<BlockPos> deferredFluids, Set<BlockPos> deferredRedstone) {
+        List<Mismatch> result = new ArrayList<>();
+        for (BlockTarget target : schematic.targets().values()) {
+            BlockPos rel = target.relativePos();
+            if (deferredFluids.contains(rel) || deferredRedstone.contains(rel)) continue;
+            Mismatch mismatch = check(level, schematic, anchor, target);
+            if (mismatch != null) result.add(mismatch);
+        }
+        return result;
+    }
+
+    public static Mismatch check(ServerLevel level, LitematicSchematic schematic, BlockPos anchor, BlockTarget target) {
+        BlockPos world = schematic.toWorld(anchor, target);
+        BlockPos rel = target.relativePos();
+        if (!level.isLoaded(world)) {
+            return new Mismatch(rel, Mismatch.Kind.HARD, "区块未加载");
+        }
+        BlockState actual = level.getBlockState(world);
+        BlockState expected = target.state();
+
+        if (expected == null) {
+            if (actual.getBlock() == net.minecraft.world.level.block.Blocks.AIR
+                    || !ItemResolver.blockId(actual.getBlock()).equals(target.blockId())) {
+                return new Mismatch(rel, Mismatch.Kind.HARD,
+                        "需要 " + target.blockId() + "（整合包未注册），当前为 " + describe(actual));
+            }
+            return null;
+        }
+
+        if (target.fluidSource()) {
+            if (actual == expected) return null;
+            return new Mismatch(rel, Mismatch.Kind.HARD,
+                    "需要流体源 " + describe(expected) + "，当前为 " + describe(actual));
+        }
+
+        if (target.fluidFlow()) {
+            FluidState actualFluid = actual.getFluidState();
+            if (actualFluid.isEmpty()
+                    || actualFluid.getType() != expected.getFluidState().getType()) {
+                return new Mismatch(rel, Mismatch.Kind.SOFT,
+                        "等待源流体扩散：需要 " + target.blockId() + "，当前为 " + describe(actual));
+            }
+            // 流动流体的 level 会随更新变化，只要流体种类一致就认为可接受
+            return null;
+        }
+
+        if (actual == expected) return null;
+        if (actual.getBlock() == expected.getBlock() && onlySoftPropertiesDiffer(expected, actual)) {
+            return new Mismatch(rel, Mismatch.Kind.SOFT,
+                    "仅剩跨层/动态属性差异：" + propertyDiff(expected, actual));
+        }
+        return new Mismatch(rel, Mismatch.Kind.HARD,
+                "需要 " + describe(expected) + "，当前为 " + describe(actual));
+    }
+
+    public static boolean onlySoftPropertiesDiffer(BlockState expected, BlockState actual) {
+        if (expected.getBlock() != actual.getBlock()) return false;
+        Map<Property<?>, Comparable<?>> ev = expected.getValues();
+        Map<Property<?>, Comparable<?>> av = actual.getValues();
+        for (Map.Entry<Property<?>, Comparable<?>> entry : ev.entrySet()) {
+            Comparable<?> other = av.get(entry.getKey());
+            if (other == null || !entry.getValue().equals(other)) {
+                if (!SOFT_PROPERTIES.contains(entry.getKey().getName())) return false;
+            }
+        }
+        // 相同方块的状态属性集合一致；这里额外检查实际状态里是否有 expected 没有的属性
+        for (Property<?> prop : av.keySet()) {
+            if (!ev.containsKey(prop) && !SOFT_PROPERTIES.contains(prop.getName())) return false;
+        }
+        return true;
+    }
+
+    private static String propertyDiff(BlockState expected, BlockState actual) {
+        StringBuilder sb = new StringBuilder();
+        for (Property<?> prop : expected.getProperties()) {
+            Object e = expected.getValue(prop);
+            Object a = actual.getValue(prop);
+            if (!e.equals(a)) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(prop.getName()).append('=').append(a).append(" (期望 ").append(e).append(')');
+            }
+        }
+        return sb.toString();
+    }
+
+    public static String describe(BlockState state) {
+        StringBuilder sb = new StringBuilder(ItemResolver.blockId(state.getBlock()));
+        Collection<Property<?>> props = state.getProperties();
+        if (!props.isEmpty()) {
+            sb.append('[');
+            boolean first = true;
+            for (Property<?> prop : props) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(prop.getName()).append('=').append(state.getValue(prop));
+            }
+            sb.append(']');
+        }
+        return sb.toString();
+    }
+}

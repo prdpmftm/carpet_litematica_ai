@@ -1,0 +1,1235 @@
+package dev.carpetlitematicaai.print;
+
+import carpet.patches.EntityPlayerMPFake;
+import dev.carpetlitematicaai.PrinterSettings;
+import dev.carpetlitematicaai.analysis.FluidSimulator;
+import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
+import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.ItemResolver;
+import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.movement.ServerNavigator;
+import dev.carpetlitematicaai.movement.ServerPathfinder;
+import dev.carpetlitematicaai.verify.LayerVerifier;
+import dev.carpetlitematicaai.verify.Mismatch;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.Container;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 一个假人的投影打印任务状态机。
+ *
+ * <p>核心循环只有三步：扫描当前层（以及之前被延后的目标）→ 选出最该做的方块 →
+ * 寻路/破坏/放置。所有高风险方块（流体、侦测器）都会先进入 waitReasons；当条件满足时，
+ * 扫描会自动重新考虑它们。waitReasons 分为：</p>
+ * <ul>
+ *     <li>SOFT：跨层依赖，允许先进入下一层（流体等待围堵、侦测器等待输入、流体权限关闭等）；</li>
+ *     <li>HARD：当前层实质错误，必须等材料/权限/寻路恢复后继续（缺料、禁止放置/破坏、无法到达等）。</li>
+ * </ul>
+ *
+ * <p>最终阶段会再次全量校验；只有全部方块状态精确一致才 DONE，仅剩 SOFT 动态属性时为
+ * DONE_WITH_WARNINGS，其余为 BLOCKED。所有等待/阻塞原因都能在 /fakeplayerprint status 中看到。</p>
+ */
+public final class PrinterJob {
+    public enum State {
+        RUNNING, PAUSED, DONE, DONE_WITH_WARNINGS, BLOCKED
+    }
+
+    private enum WaitKind { SOFT, HARD }
+    private record WaitInfo(WaitKind kind, String message) {}
+    private record Candidate(BlockPos rel, int priority, double distanceSq) {}
+
+    private static final int MAX_TICKETS = 512;
+    private static final int MAX_ACTIONS_PER_TARGET = 10;
+    private static final int TICKET_RADIUS = 1;
+
+    private static final TicketType PRINT_TICKET = new TicketType(0L,
+            TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
+
+    private final MinecraftServer server;
+    private final ServerLevel level;
+    private final String playerName;
+    private final LitematicSchematic schematic;
+    private final RedstoneAnalysis redstone;
+    private final BlockPos anchor;
+    private BlockPos supplyPos;
+
+    private State state = State.RUNNING;
+    private String terminalReason = "";
+    private String playerIssue = "";
+    private String restockNotice = "";
+    private String lastVerificationSummary = "尚未校验";
+
+    private int currentLayer = 0;
+    private boolean finalizing = false;
+    private int tickCount = 0;
+    private int cooldown = 0;
+    private int verifyAfterTick = 0;
+    private int layerVerifyFailures = 0;
+    private int lastHardMismatches = 0;
+    private int lastSoftMismatches = 0;
+    private int finalIdleTicks = 0;
+    private boolean finalSoftCorrected = false;
+
+    private final Map<BlockPos, WaitInfo> waitReasons = new LinkedHashMap<>();
+    private final Map<BlockPos, String> hardBlocked = new LinkedHashMap<>();
+    private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
+    private final Map<BlockPos, Integer> targetAttempts = new HashMap<>();
+    private final Map<BlockPos, String> deferredFluidSummaries = new LinkedHashMap<>();
+    private final Set<BlockPos> softPending = new LinkedHashSet<>();
+    private final Set<ChunkPos> tickets = new HashSet<>();
+
+    private BlockPos activeTarget;
+    private int activeSinceTick = 0;
+    private Item restockItem;
+    private int restockRetryAfter = 0;
+
+    private ServerPlayer navigatorPlayer;
+    private ServerNavigator navigator;
+    private final ScaffoldManager scaffolds = new ScaffoldManager();
+    private boolean pendingAbort;
+    private WaitKind pendingAbortKind;
+    private String pendingAbortMessage = "";
+
+    private int placedCount = 0;
+    private int brokenCount = 0;
+    private int actionCount = 0;
+
+    public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
+                      ServerLevel level, BlockPos anchor, BlockPos supplyPos) {
+        this.server = level.getServer();
+        this.level = level;
+        this.playerName = playerName;
+        this.schematic = schematic;
+        this.redstone = redstone;
+        this.anchor = anchor.immutable();
+        this.supplyPos = supplyPos == null ? null : supplyPos.immutable();
+        this.verifyAfterTick = 5;
+    }
+
+    // ------------------------------------------------------------------
+    // 公共控制接口
+    // ------------------------------------------------------------------
+
+    public String playerName() { return playerName; }
+    public LitematicSchematic schematic() { return schematic; }
+    public RedstoneAnalysis redstone() { return redstone; }
+    public BlockPos anchor() { return anchor; }
+    public ServerLevel level() { return level; }
+    public State state() { return state; }
+    public String terminalReason() { return terminalReason; }
+    public BlockPos supplyPos() { return supplyPos; }
+    public int currentLayer() { return Math.min(currentLayer, schematic.sizeY()); }
+    public boolean finalizing() { return finalizing; }
+    public int placedCount() { return placedCount; }
+    public int brokenCount() { return brokenCount; }
+
+    public boolean pause() {
+        if (state != State.RUNNING) return false;
+        state = State.PAUSED;
+        stopNavigation();
+        return true;
+    }
+
+    public boolean resume() {
+        if (state != State.PAUSED) return false;
+        state = State.RUNNING;
+        verifyAfterTick = Math.max(verifyAfterTick, tickCount + 5);
+        return true;
+    }
+
+    public void setSupply(BlockPos pos) {
+        this.supplyPos = pos == null ? null : pos.immutable();
+        this.restockRetryAfter = 0;
+        this.restockNotice = "";
+    }
+
+    public void forceStop() {
+        stopNavigation();
+        cleanupScaffolds();
+        releaseTickets();
+        state = State.BLOCKED;
+        terminalReason = "已停止";
+    }
+
+    public void shutdown() {
+        stopNavigation();
+        cleanupScaffolds();
+        releaseTickets();
+    }
+
+    /** 强制清理无法等到 tick 里逐格拆除的脚手架。正常流程会优先使用安全逐格拆除。 */
+    private void cleanupScaffolds() {
+        if (!scaffolds.hasPlan()) return;
+        ServerPlayer player = navigatorPlayer;
+        if (player == null) player = server.getPlayerList().getPlayerByName(playerName);
+        scaffolds.forceCleanup(level, player);
+    }
+
+    // ------------------------------------------------------------------
+    // 每 tick 主循环
+    // ------------------------------------------------------------------
+
+    public void tick(MinecraftServer server) {
+        if (state != State.RUNNING) return;
+        tickCount++;
+        if (!PrinterSettings.enabled()) {
+            stopNavigation();
+            playerIssue = "fakeplayerPrinterEnabled=false，任务暂停";
+            return;
+        }
+
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (!(player instanceof EntityPlayerMPFake fake)) {
+            stopNavigation();
+            playerIssue = player == null ? "假人不在线" : "同名玩家不是 Carpet 假人";
+            return;
+        }
+        if (!fake.isAlive()) {
+            stopNavigation();
+            playerIssue = "假人已死亡";
+            return;
+        }
+        if (fake.level() != level) {
+            stopNavigation();
+            playerIssue = "假人不在任务所在维度";
+            return;
+        }
+        playerIssue = "";
+
+        if (navigator == null || navigatorPlayer != fake) {
+            navigator = new ServerNavigator(fake);
+            navigatorPlayer = fake;
+        }
+
+        if (cooldown > 0) {
+            cooldown--;
+            return;
+        }
+        if (restockItem != null) {
+            tickRestock(fake);
+            return;
+        }
+        if (activeTarget != null) {
+            tickActive(fake);
+            return;
+        }
+
+        if (selectAndStart(fake)) return;
+        handleNoCandidate(fake);
+    }
+
+    // ------------------------------------------------------------------
+    // 选择下一个目标
+    // ------------------------------------------------------------------
+
+    private boolean selectAndStart(ServerPlayer player) {
+        Set<BlockPos> rels = new LinkedHashSet<>();
+        if (finalizing) {
+            rels.addAll(schematic.targets().keySet());
+        } else {
+            for (BlockTarget t : schematic.targetsInLayer(currentLayer)) rels.add(t.relativePos());
+            // 之前被延后的目标（可能来自更低层）也要继续尝试
+            rels.addAll(waitReasons.keySet());
+        }
+
+        List<Candidate> candidates = new ArrayList<>();
+        softPending.clear();
+        Item restockSuggestion = null;
+
+        for (BlockPos rel : rels) {
+            if (retryAfter.getOrDefault(rel, 0) > tickCount) continue;
+            if (hardBlocked.containsKey(rel)) continue;
+            BlockTarget target = schematic.targets().get(rel);
+            if (target == null) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+
+            if (!level.isLoaded(world)) {
+                ensureChunk(world);
+                setWait(rel, WaitKind.HARD, "区块加载中");
+                continue;
+            }
+
+            BlockState actual = level.getBlockState(world);
+            boolean satisfied = false;
+            boolean softSatisfied = false;
+
+            if (target.fluidSource()) {
+                satisfied = actual == target.state() && actual.getFluidState().isSource();
+            } else if (target.fluidFlow()) {
+                FluidState expectedFluid = target.state().getFluidState();
+                if (!actual.getFluidState().isEmpty()
+                        && actual.getFluidState().getType() == expectedFluid.getType()) {
+                    satisfied = true;
+                } else if (!actual.isAir() && actual.getFluidState().isEmpty()) {
+                    setWait(rel, WaitKind.HARD, "流动流体位置被方块占用：" + ItemResolver.blockId(actual.getBlock()));
+                    continue;
+                }
+            } else {
+                Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
+                if (mismatch == null) {
+                    satisfied = true;
+                } else if (mismatch.kind() == Mismatch.Kind.SOFT) {
+                    softSatisfied = true;
+                }
+            }
+
+            if (satisfied) {
+                clearWait(rel);
+                softPending.remove(rel);
+                targetAttempts.remove(rel);
+                if (target.fluidSource()) deferredFluidSummaries.remove(rel);
+                continue;
+            }
+            if (softSatisfied) {
+                // 跨层动态属性错误：留给逐层校验/最终校验，不在这里反复拆放
+                clearWait(rel);
+                softPending.add(rel);
+                continue;
+            }
+
+            if (target.unresolved()) {
+                hardBlocked.putIfAbsent(rel, "整合包缺少方块 " + target.blockId());
+                clearWait(rel);
+                continue;
+            }
+            if (target.unplaceableReason() != null || (!target.fluid() && target.primaryItem() == null)) {
+                hardBlocked.putIfAbsent(rel, target.unplaceableReason() != null
+                        ? target.unplaceableReason() : "没有对应的生存物品");
+                clearWait(rel);
+                continue;
+            }
+
+            if (target.fluidFlow()) {
+                setWait(rel, WaitKind.SOFT, "等待源流体扩散");
+                continue;
+            }
+
+            if (target.fluidSource()) {
+                if (!PrinterSettings.allowFluid()) {
+                    setWait(rel, WaitKind.SOFT, "流体放置权限关闭（fakeplayerPrinterAllowFluid=false）");
+                    continue;
+                }
+                FluidSimulator.Result result = FluidSimulator.simulate(level, target.state(), world, schematic, anchor);
+                if (!result.safe()) {
+                    deferredFluidSummaries.put(rel, result.summary());
+                    setWait(rel, WaitKind.SOFT, "流体延后：" + result.summary());
+                    continue;
+                }
+                deferredFluidSummaries.remove(rel);
+            }
+
+            boolean obstacle = !actual.isAir();
+            boolean observer = PrinterSettings.redstoneSafety() && redstone.isObserver(rel);
+            if (observer && !redstone.isCycleObserver(rel)) {
+                BlockPos front = redstone.frontDependency(rel);
+                if (front != null && !frontReady(front)) {
+                    setWait(rel, WaitKind.SOFT, "侦测器等待面前的方块就位");
+                    continue;
+                }
+            }
+
+            if (needsSupportCheck(target) && !target.state().canSurvive(level, world)) {
+                setWait(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
+                continue;
+            }
+
+            if (obstacle) {
+                if (!PrinterSettings.allowBreak()) {
+                    setWait(rel, WaitKind.HARD, "破坏权限关闭（fakeplayerPrinterAllowBreak=false）");
+                    continue;
+                }
+                if (actual.getDestroySpeed(level, world) < 0) {
+                    hardBlocked.put(rel, "无法破坏当前方块 " + ItemResolver.blockId(actual.getBlock()));
+                    clearWait(rel);
+                    continue;
+                }
+                if (target.fluidSource() && !hasAllMaterials(player, target)) {
+                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                    if (PrinterSettings.allowRestock() && supplyPos != null) {
+                        restockSuggestion = firstMissingItem(player, target);
+                    }
+                    continue;
+                }
+            } else {
+                if (!PrinterSettings.allowPlace()) {
+                    setWait(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
+                    continue;
+                }
+                if (!hasAllMaterials(player, target)) {
+                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                    if (PrinterSettings.allowRestock() && supplyPos != null) {
+                        restockSuggestion = firstMissingItem(player, target);
+                    }
+                    continue;
+                }
+            }
+
+            int priority = observer ? 3 : (target.fluidSource() ? 2 : 1);
+            double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
+            candidates.add(new Candidate(rel, priority, distance));
+        }
+
+        if (candidates.isEmpty()) {
+            if (restockSuggestion != null && PrinterSettings.allowRestock() && supplyPos != null
+                    && tickCount >= restockRetryAfter) {
+                startRestock(restockSuggestion);
+            }
+            return false;
+        }
+
+        candidates.sort(Comparator.comparingInt(Candidate::priority).thenComparingDouble(Candidate::distanceSq));
+        Candidate best = candidates.get(0);
+        activeTarget = best.rel;
+        activeSinceTick = tickCount;
+        finalIdleTicks = 0;
+        clearWait(best.rel);
+        return true;
+    }
+
+    /**
+     * 侦测器面向的方块是否已经完全稳定（必须精确，不能只是 SOFT 差异）。
+     */
+    private boolean frontReady(BlockPos frontRel) {
+        BlockTarget front = schematic.targets().get(frontRel);
+        if (front == null) return true;
+        BlockPos world = schematic.toWorld(anchor, front);
+        if (!level.isLoaded(world)) return false;
+        BlockState actual = level.getBlockState(world);
+        if (front.fluidFlow()) {
+            return !actual.getFluidState().isEmpty()
+                    && actual.getFluidState().getType() == front.state().getFluidState().getType();
+        }
+        if (front.fluidSource()) {
+            return actual == front.state() && actual.getFluidState().isSource();
+        }
+        return LayerVerifier.check(level, schematic, anchor, front) == null;
+    }
+
+    // ------------------------------------------------------------------
+    // 当前目标执行
+    // ------------------------------------------------------------------
+
+    private void tickActive(ServerPlayer player) {
+        BlockPos rel = activeTarget;
+        BlockTarget target = schematic.targets().get(rel);
+        if (target == null) {
+            activeTarget = null;
+            return;
+        }
+        BlockPos world = schematic.toWorld(anchor, target);
+
+        if (!level.isLoaded(world)) {
+            ensureChunk(world);
+            return;
+        }
+
+        BlockState actual = level.getBlockState(world);
+        boolean targetDone = isTargetSatisfied(target, world, actual);
+        String scaffoldError = null;
+
+        if (scaffolds.hasPlan()) {
+            scaffolds.tick(level, player, navigator);
+            if (scaffolds.isTearingDown()) return;
+            if (scaffolds.hasPlan() && !scaffolds.isReady()) {
+                // 已经开工的塔不要停在半空：即使目标被外部完成，也先搭到顶再安全拆回
+                return;
+            }
+            if (!scaffolds.hasPlan()) {
+                scaffoldError = scaffolds.takeError();
+            }
+        }
+
+        if (targetDone) {
+            if (scaffolds.hasPlan()) {
+                scaffolds.requestTeardown();
+                scaffolds.tick(level, player, navigator);
+                if (scaffolds.isIdle()) finishActive(rel);
+            } else {
+                finishActive(rel);
+            }
+            return;
+        }
+        if (scaffoldError != null) {
+            clearActive(rel, WaitKind.HARD, scaffoldError);
+            return;
+        }
+        if (pendingAbort) {
+            WaitKind kind = pendingAbortKind == null ? WaitKind.HARD : pendingAbortKind;
+            String message = pendingAbortMessage;
+            pendingAbort = false;
+            pendingAbortKind = null;
+            pendingAbortMessage = "";
+            clearActive(rel, kind, message);
+            return;
+        }
+        if (scaffolds.hasPlan() && !scaffolds.isReady()) return;
+
+        if (target.unresolved() || target.unplaceableReason() != null) {
+            hardBlocked.putIfAbsent(rel, target.unresolved() ? "缺少方块 " + target.blockId() : target.unplaceableReason());
+            abortActive(rel, WaitKind.HARD, "目标无法还原");
+            return;
+        }
+
+        if (target.fluidSource()) {
+            if (!PrinterSettings.allowFluid()) {
+                abortActive(rel, WaitKind.SOFT, "流体放置权限关闭");
+                return;
+            }
+            FluidSimulator.Result result = FluidSimulator.simulate(level, target.state(), world, schematic, anchor);
+            if (!result.safe()) {
+                deferredFluidSummaries.put(rel, result.summary());
+                abortActive(rel, WaitKind.SOFT, "流体延后：" + result.summary());
+                return;
+            }
+            deferredFluidSummaries.remove(rel);
+        }
+
+        boolean observer = PrinterSettings.redstoneSafety() && redstone.isObserver(rel);
+        if (observer && !redstone.isCycleObserver(rel)) {
+            BlockPos front = redstone.frontDependency(rel);
+            if (front != null && !frontReady(front)) {
+                abortActive(rel, WaitKind.SOFT, "侦测器等待面前的方块就位");
+                return;
+            }
+        }
+
+        if (needsSupportCheck(target) && !target.state().canSurvive(level, world)) {
+            abortActive(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
+            return;
+        }
+
+        boolean obstacle = !actual.isAir();
+        if (obstacle) {
+            if (!PrinterSettings.allowBreak()) {
+                abortActive(rel, WaitKind.HARD, "破坏权限关闭（fakeplayerPrinterAllowBreak=false）");
+                return;
+            }
+            if (actual.getDestroySpeed(level, world) < 0) {
+                hardBlocked.put(rel, "无法破坏当前方块 " + ItemResolver.blockId(actual.getBlock()));
+                abortActive(rel, WaitKind.HARD, "当前方块无法破坏");
+                return;
+            }
+            if (target.fluidSource() && !hasAllMaterials(player, target)) {
+                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                return;
+            }
+        } else {
+            if (!PrinterSettings.allowPlace()) {
+                abortActive(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
+                return;
+            }
+            if (!hasAllMaterials(player, target)) {
+                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                return;
+            }
+        }
+
+        if (!navigator.withinInteractReach(world)) {
+            if (!PrinterSettings.allowMove()) {
+                abortActive(rel, WaitKind.HARD, "移动权限关闭（fakeplayerPrinterAllowMove=false）");
+                return;
+            }
+            if (tickCount - activeSinceTick > 2400) {
+                retryAfter.put(rel, tickCount + 40);
+                abortActive(rel, WaitKind.HARD, "寻路超时");
+                return;
+            }
+            ServerNavigator.Status status = navigator.tickTowards(level, world);
+            if (status == ServerNavigator.Status.NO_PATH) {
+                if (PrinterSettings.allowScaffold() && scaffolds.isIdle()) {
+                    if (scaffolds.startToward(level, player, navigator, world)) {
+                        retryAfter.remove(rel);
+                        navigator.stop();
+                        return;
+                    }
+                    String error = scaffolds.takeError();
+                    retryAfter.put(rel, tickCount + 60);
+                    clearActive(rel, WaitKind.HARD, "无法到达，且脚手架不可用：" + (error == null ? "未知原因" : error));
+                    return;
+                }
+                retryAfter.put(rel, tickCount + 40);
+                abortActive(rel, WaitKind.HARD, "无法到达（可把假人放到附近或开启脚手架）");
+                return;
+            }
+            if (status != ServerNavigator.Status.ARRIVED) return;
+        }
+
+        navigator.stop();
+        if (obstacle) {
+            String error = breakBlock(player, world);
+            if (error != null) {
+                abortActive(rel, WaitKind.HARD, error);
+                return;
+            }
+            brokenCount++;
+            actionCount++;
+            targetAttempts.merge(rel, 1, Integer::sum);
+            cooldown = PrinterSettings.placeDelayTicks();
+            layerVerifyFailures = 0;
+            verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
+            activeSinceTick = tickCount;
+            if (targetAttempts.getOrDefault(rel, 0) > MAX_ACTIONS_PER_TARGET) {
+                hardBlocked.put(rel, "重复放置/破坏超过 " + MAX_ACTIONS_PER_TARGET + " 次仍未稳定");
+                abortActive(rel, WaitKind.HARD, "目标反复失败");
+            }
+        } else {
+            String error = placeBlock(player, target, world);
+            if (error != null) {
+                abortActive(rel, WaitKind.HARD, error);
+                return;
+            }
+            placedCount++;
+            actionCount++;
+            targetAttempts.merge(rel, 1, Integer::sum);
+            cooldown = PrinterSettings.placeDelayTicks();
+            layerVerifyFailures = 0;
+            verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
+            activeSinceTick = tickCount;
+            if (targetAttempts.getOrDefault(rel, 0) > MAX_ACTIONS_PER_TARGET) {
+                hardBlocked.put(rel, "重复放置/破坏超过 " + MAX_ACTIONS_PER_TARGET + " 次仍未稳定");
+                abortActive(rel, WaitKind.HARD, "目标反复失败");
+            }
+        }
+    }
+
+    /**
+     * 通用支撑检查：例如火把、按钮、拉杆、中继器、红石线、作物、告示牌等，
+     * 若其所需的底面/侧面支撑（可能来自尚未打印的更高层）还不存在，就先等待。
+     * 双格植物由上下两半互为依赖，当前逐格放置模型不适合用 canSurvive 判断，跳过。
+     */
+    private static boolean needsSupportCheck(BlockTarget target) {
+        if (target.state() == null || target.fluid()) return false;
+        return !(target.state().getBlock() instanceof net.minecraft.world.level.block.DoublePlantBlock);
+    }
+
+    private boolean isTargetSatisfied(BlockTarget target, BlockPos world, BlockState actual) {
+        if (target.fluidSource()) {
+            return actual == target.state() && actual.getFluidState().isSource();
+        }
+        if (target.fluidFlow()) {
+            return !actual.getFluidState().isEmpty()
+                    && actual.getFluidState().getType() == target.state().getFluidState().getType();
+        }
+        Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
+        return mismatch == null || mismatch.kind() == Mismatch.Kind.SOFT;
+    }
+
+    private void finishActive(BlockPos rel) {
+        clearWait(rel);
+        softPending.remove(rel);
+        targetAttempts.remove(rel);
+        pendingAbort = false;
+        pendingAbortKind = null;
+        pendingAbortMessage = "";
+        if (activeTarget != null && activeTarget.equals(rel)) activeTarget = null;
+        // 保持下一 tick 重新扫描；不需要额外 cooldown
+    }
+
+    /**
+     * 目标因为权限/材料/世界变化而需要放弃。如果已经有脚手架，要先安全拆回地面，
+     * 等拆完后的 tickActive 再真正 clearActive，避免假人被困在塔顶。
+     */
+    private void abortActive(BlockPos rel, WaitKind kind, String message) {
+        if (scaffolds.hasPlan()) {
+            pendingAbort = true;
+            pendingAbortKind = kind;
+            pendingAbortMessage = message;
+            scaffolds.requestTeardown();
+            if (!scaffolds.hasPlan()) {
+                pendingAbort = false;
+                clearActive(rel, kind, message);
+            }
+            return;
+        }
+        clearActive(rel, kind, message);
+    }
+
+    private void clearActive(BlockPos rel, WaitKind kind, String message) {
+        activeTarget = null;
+        stopNavigation();
+        setWait(rel, kind, message);
+    }
+
+    // ------------------------------------------------------------------
+    // 方块放置 / 破坏
+    // ------------------------------------------------------------------
+
+    private String breakBlock(ServerPlayer player, BlockPos world) {
+        BlockState state = level.getBlockState(world);
+        if (state.isAir()) return null;
+
+        boolean solid = state.getFluidState().isEmpty();
+        List<ItemStack> drops = List.of();
+        if (solid) {
+            BlockEntity be = level.getBlockEntity(world);
+            drops = Block.getDrops(state, level, world, be, player, player.getMainHandItem());
+            if (HopperSafety.nearHopper(level, world, 5)) {
+                boolean fits = true;
+                for (ItemStack drop : drops) {
+                    if (drop.isEmpty()) continue;
+                    if (!MaterialHelper.canAccept(player, drop)) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (!fits) {
+                    return "附近有漏斗且假人背包放不下破坏掉落物，已拒绝破坏";
+                }
+            }
+        }
+
+        // 注意：Level.removeBlock 对含流体的方块会留下流体（waterlogged/水本身），
+        // 这里必须显式写空气，才能真正清掉目标位置。
+        if (!level.setBlock(world, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
+            return "服务器拒绝移除该方块";
+        }
+        if (!drops.isEmpty()) {
+            for (ItemStack drop : drops) MaterialHelper.giveOrDrop(player, drop);
+        }
+        level.playSound(null, world, state.getSoundType().getBreakSound(), SoundSource.BLOCKS,
+                0.9f, 0.85f + level.getRandom().nextFloat() * 0.2f);
+        return null;
+    }
+
+    private String placeBlock(ServerPlayer player, BlockTarget target, BlockPos world) {
+        if (!PrinterSettings.allowPlace()) return "放置权限关闭";
+        if (!hasAllMaterials(player, target)) return "缺料";
+
+        BlockState expected = target.state();
+        if (expected == null) return "方块无法识别";
+
+        if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
+            BlockState now = level.getBlockState(world);
+            if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
+        }
+
+        FluidState fluidState = expected.getFluidState();
+        if (!fluidState.isEmpty() && fluidState.isSource()) {
+            Fluid fluid = fluidState.getType();
+            level.scheduleTick(world, fluid, fluid.getTickDelay(level));
+        }
+
+        if (!player.isCreative()) {
+            if (!MaterialHelper.consumeOne(player, target.primaryItem())) {
+                return "放置后扣除主材料失败";
+            }
+            if (target.extraItem() != null && !MaterialHelper.consumeOne(player, target.extraItem())) {
+                return "放置后扣除附加材料失败";
+            }
+            if (ItemResolver.returnsEmptyBucket(expected)) {
+                MaterialHelper.giveOrDrop(player, new ItemStack(Items.BUCKET));
+            }
+        }
+
+        level.playSound(null, world, expected.getSoundType().getPlaceSound(), SoundSource.BLOCKS,
+                1.0f, 0.8f + level.getRandom().nextFloat() * 0.2f);
+        return null;
+    }
+
+    // ------------------------------------------------------------------
+    // 材料
+    // ------------------------------------------------------------------
+
+    private boolean hasAllMaterials(ServerPlayer player, BlockTarget target) {
+        if (player.isCreative()) return true;
+        Map<Item, Integer> needed = new LinkedHashMap<>();
+        if (target.primaryItem() != null) needed.merge(target.primaryItem(), 1, Integer::sum);
+        if (target.extraItem() != null) needed.merge(target.extraItem(), 1, Integer::sum);
+        for (Map.Entry<Item, Integer> entry : needed.entrySet()) {
+            if (MaterialHelper.count(player, entry.getKey()) < entry.getValue()) return false;
+        }
+        return true;
+    }
+
+    private String missingMaterialText(ServerPlayer player, BlockTarget target) {
+        if (player.isCreative()) return "无";
+        List<String> missing = new ArrayList<>();
+        if (target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) {
+            missing.add(MaterialHelper.itemName(target.primaryItem()).getString());
+        }
+        if (target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) {
+            missing.add(MaterialHelper.itemName(target.extraItem()).getString());
+        }
+        return missing.isEmpty() ? "背包数量不足" : String.join("、", missing);
+    }
+
+    private Item firstMissingItem(ServerPlayer player, BlockTarget target) {
+        if (player.isCreative()) return null;
+        if (target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) return target.primaryItem();
+        if (target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) return target.extraItem();
+        return null;
+    }
+
+    private void startRestock(Item item) {
+        if (!PrinterSettings.allowRestock() || supplyPos == null || item == null) return;
+        if (tickCount < restockRetryAfter) return;
+        restockItem = item;
+        restockNotice = "";
+        stopNavigation();
+        activeTarget = null;
+    }
+
+    private void tickRestock(ServerPlayer player) {
+        Item item = restockItem;
+        if (item == null) return;
+        if (!PrinterSettings.allowRestock() || supplyPos == null) {
+            restockItem = null;
+            restockRetryAfter = tickCount + 40;
+            restockNotice = "自动补货被关闭";
+            return;
+        }
+        BlockPos supply = supplyPos;
+        if (!level.isLoaded(supply)) {
+            ensureChunk(supply);
+            return;
+        }
+        if (!(level.getBlockEntity(supply) instanceof Container container)) {
+            restockItem = null;
+            restockRetryAfter = tickCount + 80;
+            restockNotice = "补给坐标不是容器（箱子/潜影盒等）";
+            return;
+        }
+        if (!navigator.withinInteractReach(supply)) {
+            if (!PrinterSettings.allowMove()) {
+                restockItem = null;
+                restockRetryAfter = tickCount + 40;
+                restockNotice = "移动权限关闭，无法去补给点";
+                return;
+            }
+            ServerNavigator.Status status = navigator.tickTowards(level, supply);
+            if (status == ServerNavigator.Status.NO_PATH) {
+                restockItem = null;
+                restockRetryAfter = tickCount + 80;
+                restockNotice = "无法到达补给点";
+            }
+            return;
+        }
+        navigator.stop();
+
+        int needed = Math.min(64, countOutstandingMaterial(item));
+        int capacity = MaterialHelper.capacityFor(player, new ItemStack(item));
+        int taken = MaterialHelper.withdraw(container, player, item, Math.min(needed, capacity));
+        restockItem = null;
+        restockRetryAfter = tickCount + (taken > 0 ? 4 : 80);
+        restockNotice = taken > 0
+                ? "已从补给点取出 " + taken + " 个 " + MaterialHelper.itemName(item).getString()
+                : "补给点没有可取的 " + MaterialHelper.itemName(item).getString() + "，或背包已满";
+    }
+
+    private int countOutstandingMaterial(Item item) {
+        int count = 0;
+        for (BlockTarget target : schematic.targets().values()) {
+            if (count >= 64) break;
+            if (hardBlocked.containsKey(target.relativePos())) continue;
+            boolean uses = target.primaryItem() == item || target.extraItem() == item;
+            if (!uses) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) {
+                count++;
+                continue;
+            }
+            BlockState actual = level.getBlockState(world);
+            if (target.fluidSource()) {
+                if (!(actual == target.state() && actual.getFluidState().isSource())) count++;
+            } else if (target.fluidFlow()) {
+                // 流动流体不需要单独材料
+            } else {
+                Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
+                if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) count++;
+            }
+        }
+        return count;
+    }
+
+    // ------------------------------------------------------------------
+    // 层结束、校验与推进
+    // ------------------------------------------------------------------
+
+    private void handleNoCandidate(ServerPlayer player) {
+        if (hasHardWait()) return;
+
+        if (finalizing) {
+            if (tickCount < verifyAfterTick) return;
+            finalizeStep(player);
+            return;
+        }
+
+        if (!PrinterSettings.verifyEachLayer()) {
+            advanceLayer();
+            return;
+        }
+        if (tickCount < verifyAfterTick) return;
+
+        Set<BlockPos> skip = new LinkedHashSet<>(waitReasons.keySet());
+        skip.addAll(hardBlocked.keySet());
+        List<Mismatch> mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, currentLayer, skip, skip);
+        int hard = 0, soft = 0;
+        List<Mismatch> hardList = new ArrayList<>();
+        for (Mismatch mismatch : mismatches) {
+            if (mismatch.kind() == Mismatch.Kind.HARD) {
+                hard++;
+                hardList.add(mismatch);
+            } else {
+                soft++;
+            }
+        }
+        lastHardMismatches = hard;
+        lastSoftMismatches = soft;
+        lastVerificationSummary = "第 " + (currentLayer + 1) + " 层：HARD=" + hard + " SOFT=" + soft;
+
+        if (hard > 0) {
+            if (layerVerifyFailures >= 3) {
+                for (Mismatch mismatch : hardList) {
+                    hardBlocked.putIfAbsent(mismatch.relativePos(), "逐层校验连续失败：" + mismatch.detail());
+                }
+                advanceLayer();
+                return;
+            }
+            layerVerifyFailures++;
+            verifyAfterTick = tickCount + 6;
+            return;
+        }
+
+        advanceLayer();
+    }
+
+    private void advanceLayer() {
+        if (currentLayer + 1 >= schematic.sizeY()) {
+            if (!finalizing) {
+                finalizing = true;
+                currentLayer = schematic.sizeY();
+                finalIdleTicks = 0;
+                finalSoftCorrected = false;
+                verifyAfterTick = tickCount + 30;
+                stopNavigation();
+            }
+            return;
+        }
+        currentLayer++;
+        layerVerifyFailures = 0;
+        verifyAfterTick = tickCount;
+        softPending.clear();
+    }
+
+    private void finalizeStep(ServerPlayer player) {
+        List<Mismatch> mismatches = LayerVerifier.verifyAll(level, schematic, anchor, Set.of(), Set.of());
+        List<Mismatch> hard = new ArrayList<>();
+        List<Mismatch> soft = new ArrayList<>();
+        for (Mismatch mismatch : mismatches) {
+            if (mismatch.kind() == Mismatch.Kind.HARD) hard.add(mismatch);
+            else soft.add(mismatch);
+        }
+        lastHardMismatches = hard.size();
+        lastSoftMismatches = soft.size();
+
+        if (mismatches.isEmpty()) {
+            finish(State.DONE, "全部 " + schematic.totalBlocks() + " 个非空气方块状态一致");
+            return;
+        }
+
+        if (!soft.isEmpty() && !finalSoftCorrected) {
+            // 最终验收前尝试把邻居/红石动态属性纠正一次；不消耗材料，只纠正已存在方块的状态
+            for (Mismatch mismatch : soft) {
+                BlockTarget target = schematic.targets().get(mismatch.relativePos());
+                if (target == null || target.state() == null) continue;
+                BlockPos world = schematic.toWorld(anchor, target);
+                if (level.isLoaded(world) && level.getBlockState(world).getBlock() == target.state().getBlock()) {
+                    level.setBlock(world, target.state(), Block.UPDATE_ALL);
+                }
+            }
+            finalSoftCorrected = true;
+            verifyAfterTick = tickCount + 20;
+            return;
+        }
+
+        if (!hard.isEmpty()) {
+            finalIdleTicks += 5;
+            if (finalIdleTicks >= 40) {
+                Mismatch first = hard.get(0);
+                StringBuilder reason = new StringBuilder("最终校验未通过：剩余 " + hard.size() + " 个 HARD、"
+                        + soft.size() + " 个 SOFT 差异；例如 " + first.relativePos().toShortString() + " "
+                        + first.detail());
+                if (!waitReasons.isEmpty()) {
+                    reason.append("；等待 ").append(waitReasons.size()).append(" 项");
+                }
+                if (!hardBlocked.isEmpty()) {
+                    reason.append("；无法还原 ").append(hardBlocked.size()).append(" 项");
+                }
+                finish(State.BLOCKED, reason.toString());
+            } else {
+                verifyAfterTick = tickCount + 5;
+            }
+            return;
+        }
+
+        // hard 为空，但仍有 SOFT 动态属性差异
+        lastVerificationSummary = "最终校验：仅剩 " + soft.size() + " 个 SOFT 属性差异";
+        finish(State.DONE_WITH_WARNINGS, "方块均已就位，但仍有 " + soft.size()
+                + " 个邻居/红石动态属性与投影不同（可重启任务或等电路稳定后手动重新校验）");
+    }
+
+    private void finish(State finalState, String reason) {
+        stopNavigation();
+        cleanupScaffolds();
+        releaseTickets();
+        state = finalState;
+        terminalReason = reason;
+        activeTarget = null;
+        restockItem = null;
+    }
+
+    /** 管理器捕获到未预期异常时调用，保留清晰的失败原因供 status 查看。 */
+    public void fail(String reason) {
+        stopNavigation();
+        cleanupScaffolds();
+        releaseTickets();
+        state = State.BLOCKED;
+        terminalReason = reason;
+    }
+
+    // ------------------------------------------------------------------
+    // 等待原因与提示
+    // ------------------------------------------------------------------
+
+    private boolean hasHardWait() {
+        for (WaitInfo info : waitReasons.values()) {
+            if (info.kind() == WaitKind.HARD) return true;
+        }
+        return false;
+    }
+
+    private void setWait(BlockPos rel, WaitKind kind, String message) {
+        if (hardBlocked.containsKey(rel)) return;
+        WaitInfo old = waitReasons.get(rel);
+        if (old != null && old.kind() == WaitKind.HARD && kind == WaitKind.SOFT) return;
+        waitReasons.put(rel, new WaitInfo(kind, message));
+    }
+
+    private void clearWait(BlockPos rel) {
+        waitReasons.remove(rel);
+    }
+
+    // ------------------------------------------------------------------
+    // 区块票据（非持久化，任务结束撤销）
+    // ------------------------------------------------------------------
+
+    private void ensureChunk(BlockPos world) {
+        if (level.isLoaded(world)) return;
+        if (tickets.size() >= MAX_TICKETS) return;
+        ChunkPos chunk = new ChunkPos(world);
+        if (tickets.add(chunk)) {
+            level.getChunkSource().addTicketWithRadius(PRINT_TICKET, chunk, TICKET_RADIUS);
+        }
+    }
+
+    private void releaseTickets() {
+        for (ChunkPos chunk : tickets) {
+            level.getChunkSource().removeTicketWithRadius(PRINT_TICKET, chunk, TICKET_RADIUS);
+        }
+        tickets.clear();
+    }
+
+    private void stopNavigation() {
+        if (navigator != null) navigator.stop();
+    }
+
+    // ------------------------------------------------------------------
+    // 查询 / 指令输出
+    // ------------------------------------------------------------------
+
+    public record VerifyReport(int layerIndex, int hard, int soft, List<String> samples) {}
+
+    public VerifyReport verifyManually(Integer worldY) {
+        Set<BlockPos> skip = new LinkedHashSet<>(waitReasons.keySet());
+        skip.addAll(hardBlocked.keySet());
+        List<Mismatch> mismatches;
+        int layerIndex;
+        if (worldY == null) {
+            if (finalizing) {
+                mismatches = LayerVerifier.verifyAll(level, schematic, anchor, skip, skip);
+                layerIndex = -1;
+            } else {
+                layerIndex = currentLayer;
+                mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, currentLayer, skip, skip);
+            }
+        } else {
+            layerIndex = worldY - anchor.getY();
+            if (layerIndex < 0 || layerIndex >= schematic.sizeY()) {
+                throw new IllegalArgumentException("Y=" + worldY + " 不在投影范围 [" + anchor.getY()
+                        + ", " + (anchor.getY() + schematic.sizeY() - 1) + "] 内");
+            }
+            mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, layerIndex, skip, skip);
+        }
+        int hard = 0, soft = 0;
+        List<String> samples = new ArrayList<>();
+        for (Mismatch mismatch : mismatches) {
+            if (mismatch.kind() == Mismatch.Kind.HARD) hard++;
+            else soft++;
+            if (samples.size() < 5) {
+                samples.add(mismatch.relativePos().toShortString() + " " + mismatch.detail());
+            }
+        }
+        return new VerifyReport(layerIndex, hard, soft, samples);
+    }
+
+    public List<String> statusLines() {
+        List<String> lines = new ArrayList<>();
+        lines.add("任务 " + playerName + "： " + stateName());
+        if (!playerIssue.isBlank()) lines.add("假人状态：" + playerIssue);
+        if (state == State.RUNNING || state == State.PAUSED) {
+            String layerText = finalizing ? "最终校验" : ("第 " + (currentLayer + 1) + "/" + schematic.sizeY()
+                    + " 层（世界 Y=" + (anchor.getY() + currentLayer) + "）");
+            lines.add("进度：" + progressText() + "，" + layerText);
+        } else if (state == State.DONE || state == State.DONE_WITH_WARNINGS) {
+            lines.add("完成：放置 " + placedCount + "，破坏 " + brokenCount + "，校验 " + lastVerificationSummary);
+        }
+        if (!terminalReason.isBlank()) lines.add("结果：" + terminalReason);
+
+        if (state == State.RUNNING || state == State.PAUSED) {
+            int deferredFluids = 0, deferredObservers = 0;
+            for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
+                BlockTarget target = schematic.targets().get(entry.getKey());
+                if (target == null) continue;
+                if (target.fluidSource()) deferredFluids++;
+                if (redstone.isObserver(entry.getKey())) deferredObservers++;
+            }
+            if (deferredFluids > 0) {
+                String summary = deferredFluidSummaries.values().stream().findFirst().orElse("等待围堵完成");
+                lines.add("延后流体：" + deferredFluids + " 个（" + summary + "）");
+            }
+            if (deferredObservers > 0) lines.add("延后侦测器：" + deferredObservers + " 个（等待输入方块或环内触发源）");
+            if (!restockNotice.isBlank()) lines.add("补给：" + restockNotice);
+
+            List<String> missing = missingMaterialLines();
+            if (!missing.isEmpty()) lines.add("缺料：" + String.join("，", missing));
+
+            if (!hardBlocked.isEmpty()) {
+                lines.add("无法还原：" + hardBlocked.size() + " 项");
+                hardBlocked.entrySet().stream().limit(3)
+                        .forEach(e -> lines.add("  - " + e.getKey().toShortString() + " " + e.getValue()));
+            }
+            long hardWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.HARD).count();
+            long softWaits = waitReasons.size() - hardWaits;
+            if (hardWaits + softWaits > 0) {
+                lines.add("等待项：HARD=" + hardWaits + "，SOFT=" + softWaits);
+                waitReasons.entrySet().stream().limit(3)
+                        .forEach(e -> lines.add("  - " + e.getKey().toShortString() + " " + e.getValue().message()));
+            }
+        }
+
+        lines.add("红石：" + (PrinterSettings.redstoneSafety() ? "防护开启" : "防护关闭")
+                + "，链 " + redstone.chainCount() + " 条/最长 " + redstone.longestChain()
+                + "，风险 " + redstone.riskyObservers().size());
+        for (String warning : redstone.warnings()) {
+            lines.add("  ! " + warning);
+        }
+        if (scaffolds.hasPlan()) {
+            lines.add("脚手架：" + scaffolds.blocksBuilt() + " 格 @ " + scaffolds.base().toShortString()
+                    + "，阶段 " + scaffoldPhaseName());
+        }
+        if (supplyPos != null) {
+            lines.add("补给点：" + supplyPos.toShortString());
+        }
+        if (schematic.tileEntityCount() > 0) {
+            lines.add("提示：投影含 " + schematic.tileEntityCount() + " 个方块实体 NBT，本模组只还原方块状态，不写入箱子/告示牌内容");
+        }
+        return lines;
+    }
+
+    private String scaffoldPhaseName() {
+        return switch (scaffolds.phase()) {
+            case IDLE -> "空闲";
+            case TO_BASE -> "前往基座";
+            case BUILDING -> "向上搭脚手架";
+            case READY -> "就位";
+            case TEARING_DOWN -> "逐格拆除";
+        };
+    }
+
+    private String stateName() {
+        return switch (state) {
+            case RUNNING -> "运行中";
+            case PAUSED -> "已暂停";
+            case DONE -> "已完成";
+            case DONE_WITH_WARNINGS -> "完成（有警告）";
+            case BLOCKED -> "阻塞/停止";
+        };
+    }
+
+    private String progressText() {
+        int done = 0, soft = 0;
+        for (BlockTarget target : schematic.targets().values()) {
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) continue;
+            Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
+            if (mismatch == null) done++;
+            else if (mismatch.kind() == Mismatch.Kind.SOFT) soft++;
+        }
+        int total = schematic.totalBlocks();
+        int percent = total == 0 ? 100 : (int) Math.round((done + soft) * 100.0 / total);
+        return percent + "%（精确 " + done + " + 动态 " + soft + " / " + total + "）";
+    }
+
+    private List<String> missingMaterialLines() {
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (player == null || player.isCreative()) return List.of();
+        Map<Item, Integer> need = new LinkedHashMap<>();
+        for (BlockTarget target : schematic.targets().values()) {
+            if (hardBlocked.containsKey(target.relativePos())) continue;
+            if (target.fluidFlow()) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) {
+                addNeeds(need, target);
+                continue;
+            }
+            BlockState actual = level.getBlockState(world);
+            if (target.fluidSource()) {
+                if (!(actual == target.state() && actual.getFluidState().isSource())) addNeeds(need, target);
+            } else {
+                Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
+                if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) addNeeds(need, target);
+            }
+        }
+        List<String> result = new ArrayList<>();
+        int limit = 6;
+        for (Map.Entry<Item, Integer> entry : need.entrySet()) {
+            int have = MaterialHelper.count(player, entry.getKey());
+            if (have < entry.getValue()) {
+                result.add(MaterialHelper.itemName(entry.getKey()).getString() + " x" + (entry.getValue() - have));
+                if (result.size() >= limit) break;
+            }
+        }
+        if (need.size() > limit) result.add("……");
+        return result;
+    }
+
+    private void addNeeds(Map<Item, Integer> need, BlockTarget target) {
+        if (target.primaryItem() != null) need.merge(target.primaryItem(), 1, Integer::sum);
+        if (target.extraItem() != null) need.merge(target.extraItem(), 1, Integer::sum);
+    }
+}

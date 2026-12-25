@@ -1,0 +1,262 @@
+package dev.carpetlitematicaai.movement;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.function.Predicate;
+
+/**
+ * 服务端 A* 体素寻路，目标不是“走到某一个固定坐标”，而是“走到任意一个能用 4.5 格
+ * 交互距离够到目标方块、且可站立的格子”。
+ *
+ * <p>这是对 Baritone 寻路在服务端假人场景下的精简移植：保留可站立点判定、跳跃上一格、
+ * 最多下落 3 格、对角线不切角、活板/危险方块规避与节点上限；去掉客户端回放、区块缓存线程
+ * 以及复杂 cost 系统。所有查询都在服务器线程完成，避免并发访问世界状态。</p>
+ */
+public final class ServerPathfinder {
+    public static final double INTERACT_REACH = 4.5;
+    public static final double PATH_GOAL_REACH = 4.2;
+    private static final int MAX_NODES = 9000;
+    private static final Direction[] CARDINALS = {
+            Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST
+    };
+
+    private ServerPathfinder() {}
+
+    /**
+     * @return 包含起点与终点的路径；失败时返回空列表。路径中的节点是玩家“脚所在格”。
+     *         终点是“任意一个可以用 4.2 格够到目标方块的站立格”。
+     */
+    public static List<BlockPos> findPath(ServerLevel level, BlockPos startFeet, BlockPos target) {
+        if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
+        if (withinReachFromFeet(startFeet, target, PATH_GOAL_REACH)) {
+            return List.of(startFeet);
+        }
+        return search(level, startFeet, pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH), target, 24, 20);
+    }
+
+    /** 走到指定脚部格子（用于脚手架基座/精确站位）。 */
+    public static List<BlockPos> findPathToCell(ServerLevel level, BlockPos startFeet, BlockPos goalCell) {
+        if (!level.isLoaded(startFeet) || !level.isLoaded(goalCell)) return List.of();
+        if (startFeet.equals(goalCell)) return List.of(startFeet);
+        return search(level, startFeet, pos -> pos.equals(goalCell), goalCell, 24, 20);
+    }
+
+    /**
+     * 寻找一个可以起脚手架基座的位置：距离目标水平不超过 3 格、在目标下方至少 1 格、
+     * 基座上方到目标高度这一列都是空气，且基座本身可通过正常寻路到达。
+     *
+     * @return 完整的寻路路径（最后一项是基座）；找不到时返回空列表
+     */
+    public static List<BlockPos> findTowerBase(ServerLevel level, BlockPos startFeet, BlockPos target, int maxHeight) {
+        if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
+        Predicate<BlockPos> isTowerBase = pos -> isTowerBase(level, pos, target, maxHeight);
+        return search(level, startFeet, isTowerBase, target, 16, Math.max(24, maxHeight + 2));
+    }
+
+    public static boolean isTowerBase(ServerLevel level, BlockPos feet, BlockPos target, int maxHeight) {
+        if (!isStandable(level, feet)) return false;
+        int dx = feet.getX() - target.getX();
+        int dz = feet.getZ() - target.getZ();
+        if (dx == 0 && dz == 0) return false;
+        if (dx * dx + dz * dz > 9.0) return false;
+        int height = target.getY() - 1 - feet.getY();
+        if (height < 1 || height > maxHeight) return false;
+        // 多检查目标上方一格，给起跳放最后一块脚手架留出头部空间；
+        // 目标本身在相邻列，不会被这一列上的脚手架覆盖。
+        for (int y = feet.getY(); y <= target.getY() + 1; y++) {
+            if (!level.isLoaded(new BlockPos(feet.getX(), y, feet.getZ()))) return false;
+            if (!level.getBlockState(new BlockPos(feet.getX(), y, feet.getZ())).isAir()) return false;
+        }
+        return true;
+    }
+
+    private static List<BlockPos> search(ServerLevel level, BlockPos startFeet, Predicate<BlockPos> goalTest,
+                                         BlockPos focus, int horizontalMargin, int verticalMargin) {
+        int minX = Math.min(startFeet.getX(), focus.getX()) - horizontalMargin;
+        int maxX = Math.max(startFeet.getX(), focus.getX()) + horizontalMargin;
+        int minZ = Math.min(startFeet.getZ(), focus.getZ()) - horizontalMargin;
+        int maxZ = Math.max(startFeet.getZ(), focus.getZ()) + horizontalMargin;
+        int minY = Math.max(level.getMinY(), Math.min(startFeet.getY(), focus.getY()) - verticalMargin);
+        int maxY = Math.min(level.getMaxY() + 1, Math.max(startFeet.getY(), focus.getY()) + verticalMargin);
+
+        PriorityQueue<Point> open = new PriorityQueue<>(Comparator.comparingDouble(Point::f));
+        Map<BlockPos, Integer> gScore = new HashMap<>();
+        Map<BlockPos, BlockPos> parent = new HashMap<>();
+        Map<BlockPos, Integer> closed = new HashMap<>();
+        gScore.put(startFeet, 0);
+        open.add(new Point(startFeet, heuristic(startFeet, focus), 0));
+
+        int expanded = 0;
+        BlockPos goal = null;
+        while (!open.isEmpty()) {
+            Point current = open.poll();
+            Integer best = closed.get(current.pos);
+            if (best != null && best <= current.g) continue;
+            closed.put(current.pos, current.g);
+            if (current.g != gScore.getOrDefault(current.pos, Integer.MAX_VALUE)) continue;
+            if (++expanded > MAX_NODES) break;
+
+            if (goalTest.test(current.pos)) {
+                goal = current.pos;
+                break;
+            }
+
+            for (Neighbor neighbor : neighbors(level, current.pos, minX, maxX, minY, maxY, minZ, maxZ)) {
+                int ng = current.g + neighbor.cost;
+                if (ng >= gScore.getOrDefault(neighbor.pos, Integer.MAX_VALUE)) continue;
+                Integer closedG = closed.get(neighbor.pos);
+                if (closedG != null && closedG <= ng) continue;
+                gScore.put(neighbor.pos, ng);
+                parent.put(neighbor.pos, current.pos);
+                open.add(new Point(neighbor.pos, ng + heuristic(neighbor.pos, focus), ng));
+            }
+        }
+
+        if (goal == null) return List.of();
+        List<BlockPos> path = new ArrayList<>();
+        BlockPos cursor = goal;
+        while (cursor != null) {
+            path.add(cursor);
+            if (cursor.equals(startFeet)) break;
+            cursor = parent.get(cursor);
+        }
+        Collections.reverse(path);
+        return path;
+    }
+
+    private static List<Neighbor> neighbors(ServerLevel level, BlockPos pos,
+                                            int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
+        List<Neighbor> result = new ArrayList<>(12);
+        if (!isStandable(level, pos)) return result;
+
+        for (Direction dir : CARDINALS) {
+            int nx = pos.getX() + dir.getStepX();
+            int nz = pos.getZ() + dir.getStepZ();
+            if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+
+            // 同层
+            BlockPos same = new BlockPos(nx, pos.getY(), nz);
+            if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
+                result.add(new Neighbor(same, 10));
+            }
+            // 上一格
+            if (pos.getY() + 1 <= maxY) {
+                BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
+                if (isStandable(level, up)) {
+                    result.add(new Neighbor(up, 16));
+                }
+            }
+            // 最多下落三格
+            for (int drop = 1; drop <= 3; drop++) {
+                int ny = pos.getY() - drop;
+                if (ny < minY) break;
+                BlockPos down = new BlockPos(nx, ny, nz);
+                if (!isStandable(level, down)) continue;
+                boolean clear = true;
+                for (int y = ny; y <= pos.getY(); y++) {
+                    if (!isBodySpace(level, new BlockPos(nx, y, nz))) {
+                        clear = false;
+                        break;
+                    }
+                }
+                if (clear) result.add(new Neighbor(down, 10 + drop * 6));
+                break;
+            }
+        }
+
+        // 对角同层移动，要求两个直角邻格都可站立，避免从栅栏角/墙缝里挤过去
+        Direction[] diagonals = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+        for (int i = 0; i < 2; i++) {
+            for (int j = 2; j < 4; j++) {
+                Direction a = diagonals[i];
+                Direction b = diagonals[j];
+                int nx = pos.getX() + a.getStepX() + b.getStepX();
+                int nz = pos.getZ() + a.getStepZ() + b.getStepZ();
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                BlockPos sideA = pos.relative(a);
+                BlockPos sideB = pos.relative(b);
+                BlockPos diag = new BlockPos(nx, pos.getY(), nz);
+                if (!isBodySpace(level, sideA) || !isBodySpace(level, sideA.above())
+                        || !isBodySpace(level, sideB) || !isBodySpace(level, sideB.above())) continue;
+                if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, diag)) {
+                    result.add(new Neighbor(diag, 14));
+                }
+            }
+        }
+        return result;
+    }
+
+    public static boolean isStandable(ServerLevel level, BlockPos feet) {
+        if (!isBodySpace(level, feet) || !isBodySpace(level, feet.above())) return false;
+        BlockPos belowPos = feet.below();
+        if (!level.isLoaded(belowPos)) return false;
+        BlockState support = level.getBlockState(belowPos);
+        if (support.is(Blocks.MAGMA_BLOCK) || support.is(Blocks.CACTUS) || support.is(Blocks.SWEET_BERRY_BUSH)) {
+            return false;
+        }
+        return support.isFaceSturdy(level, belowPos, Direction.UP)
+                || support.is(Blocks.SCAFFOLDING);
+    }
+
+    public static boolean isBodySpace(ServerLevel level, BlockPos pos) {
+        if (!level.isLoaded(pos)) return false;
+        BlockState state = level.getBlockState(pos);
+        if (!state.getFluidState().isEmpty()) return false;
+        if (state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE) || state.is(Blocks.POWDER_SNOW)) return false;
+        return state.getCollisionShape(level, pos).isEmpty();
+    }
+
+    public static boolean withinReach(ServerLevel level, BlockPos feet, BlockPos target, double reach) {
+        return withinReachFromFeet(feet, target, reach);
+    }
+
+    public static boolean withinReachFromFeet(BlockPos feet, BlockPos target, double reach) {
+        double ex = feet.getX() + 0.5;
+        double ey = feet.getY() + 1.62;
+        double ez = feet.getZ() + 0.5;
+        double tx = target.getX() + 0.5;
+        double ty = target.getY() + 0.5;
+        double tz = target.getZ() + 0.5;
+        return (ex - tx) * (ex - tx) + (ey - ty) * (ey - ty) + (ez - tz) * (ez - tz) <= reach * reach;
+    }
+
+    private static double heuristic(BlockPos pos, BlockPos target) {
+        double dx = pos.getX() - target.getX();
+        double dz = pos.getZ() - target.getZ();
+        double dy = pos.getY() - target.getY();
+        return Math.sqrt(dx * dx + dz * dz + dy * dy * 1.4) * 8.0;
+    }
+
+    private record Neighbor(BlockPos pos, int cost) {}
+
+    private static final class Point {
+        final BlockPos pos;
+        final double f;
+        final int g;
+
+        Point(BlockPos pos) {
+            this(pos, 0, 0);
+        }
+
+        Point(BlockPos pos, double f, int g) {
+            this.pos = pos;
+            this.f = f;
+            this.g = g;
+        }
+
+        double f() { return f; }
+    }
+}

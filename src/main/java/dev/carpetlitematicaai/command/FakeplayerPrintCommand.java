@@ -1,0 +1,310 @@
+package dev.carpetlitematicaai.command;
+
+import carpet.patches.EntityPlayerMPFake;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
+import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.print.PrinterJob;
+import dev.carpetlitematicaai.print.PrinterManager;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * /fakeplayerprint 系列指令。
+ *
+ * <p>start/supply 的 x y z 都是普通整数坐标。start 的坐标对应投影包围盒的最小角；
+ * 打印仍从投影的 Y 最小层开始向上逐层进行。</p>
+ */
+public final class FakeplayerPrintCommand {
+    private FakeplayerPrintCommand() {}
+
+    private static final SuggestionProvider<CommandSourceStack> FILES = (ctx, builder) -> {
+        List<String> names = PrinterManager.listSchematics();
+        if (names.isEmpty()) {
+            return Suggestions.empty();
+        }
+        return SharedSuggestionProvider.suggest(names, builder);
+    };
+
+    private static final SuggestionProvider<CommandSourceStack> FAKE_PLAYERS = (ctx, builder) -> {
+        List<String> names = new ArrayList<>();
+        for (ServerPlayer player : ctx.getSource().getServer().getPlayerList().getPlayers()) {
+            if (player instanceof EntityPlayerMPFake) names.add(player.getGameProfile().name());
+        }
+        return SharedSuggestionProvider.suggest(names, builder);
+    };
+
+    private static final SuggestionProvider<CommandSourceStack> JOB_NAMES = (ctx, builder) -> {
+        List<String> names = new ArrayList<>();
+        for (PrinterJob job : PrinterManager.jobs()) names.add(job.playerName());
+        return SharedSuggestionProvider.suggest(names, builder);
+    };
+
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+        com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> root =
+                Commands.literal("fakeplayerprint")
+                        .requires(source -> source.permissions().hasPermission(
+                                net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER));
+
+        root.then(Commands.literal("load")
+                .then(Commands.argument("file", StringArgumentType.string())
+                        .suggests(FILES)
+                        .executes(FakeplayerPrintCommand::load)));
+
+        root.then(Commands.literal("start")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .executes(FakeplayerPrintCommand::start))))));
+
+        root.then(Commands.literal("supply")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .executes(FakeplayerPrintCommand::supply))))));
+
+        root.then(Commands.literal("verify")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .then(Commands.argument("layerY", IntegerArgumentType.integer())
+                                .executes(FakeplayerPrintCommand::verify))
+                        .executes(FakeplayerPrintCommand::verify)));
+
+        root.then(Commands.literal("status")
+                .executes(ctx -> status(ctx, null))
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .executes(ctx -> status(ctx, StringArgumentType.getString(ctx, "fakeplayerName")))));
+
+        root.then(Commands.literal("pause")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .executes(ctx -> pauseResume(ctx, false))));
+
+        root.then(Commands.literal("resume")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .executes(ctx -> pauseResume(ctx, true))));
+
+        root.then(Commands.literal("stop")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .executes(FakeplayerPrintCommand::stop)));
+
+        dispatcher.register(root);
+    }
+
+    private static void reply(CommandContext<CommandSourceStack> ctx, String text) {
+        ctx.getSource().sendSuccess(() -> Component.literal(text), false);
+    }
+
+    private static void error(CommandContext<CommandSourceStack> ctx, String text) {
+        ctx.getSource().sendFailure(Component.literal(text));
+    }
+
+    private static int load(CommandContext<CommandSourceStack> ctx) {
+        String file = StringArgumentType.getString(ctx, "file");
+        CommandSourceStack source = ctx.getSource();
+        ServerLevel previewLevel = source.getLevel();
+        BlockPos previewAnchor = null;
+        ServerPlayer player = source.getPlayer();
+        if (player != null) {
+            previewAnchor = player.blockPosition();
+        }
+        try {
+            PrinterManager.LoadReport report = PrinterManager.loadSchematic(source.getServer(), file, previewLevel, previewAnchor);
+            LitematicSchematic s = report.schematic();
+            RedstoneAnalysis r = report.analysis();
+            reply(ctx, "已加载投影 '" + s.name() + "'（" + s.fileName() + "）");
+            reply(ctx, "尺寸 " + s.sizeX() + "×" + s.sizeY() + "×" + s.sizeZ() + "，区域 " + s.regionCount()
+                    + "，非空气方块 " + s.totalBlocks() + "，作者 " + (s.author().isBlank() ? "未知" : s.author()));
+            reply(ctx, "流体源 " + s.sourceFluidCount() + "，流动流体元 " + s.flowFluidCount()
+                    + "，无法用物品还原 " + (s.unplaceableCount() + s.unresolvedCount())
+                    + "（未注册 " + s.unresolvedCount() + "）");
+            reply(ctx, "红石：" + String.join("；", r.warnings().isEmpty() ? List.of("未发现侦测器链/红石风险") : r.warnings()));
+            if (report.previewSources() > 0) {
+                reply(ctx, "流体预演：检查 " + report.previewSources() + " 个源，安全 " + report.previewSafe()
+                        + "，需延后 " + report.previewUnsafe() + "。");
+            }
+            reply(ctx, report.previewNote());
+            if (s.warnings().size() > 0) {
+                reply(ctx, "加载警告 " + s.warnings().size() + " 条，例如：" + s.warnings().get(0));
+            }
+            for (String warning : s.warnings().stream().skip(1).limit(2).toList()) {
+                reply(ctx, "  - " + warning);
+            }
+            reply(ctx, "将投影放到 " + PrinterManager.schematicsDir() + " 后，使用 /fakeplayerprint start <假人> <最小角x> <最小角y> <最小角z>");
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "加载失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int start(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        BlockPos anchor = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        try {
+            PrinterJob job = PrinterManager.startJob(name, anchor);
+            responseStart(ctx, job, anchor);
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "启动失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static void responseStart(CommandContext<CommandSourceStack> ctx, PrinterJob job, BlockPos anchor) {
+        LitematicSchematic s = job.schematic();
+        reply(ctx, "假人 " + job.playerName() + " 开始打印 '" + s.name() + "'，锚点 " + anchor.toShortString()
+                + "（投影最小角），尺寸 " + s.sizeX() + "×" + s.sizeY() + "×" + s.sizeZ());
+        reply(ctx, "目标方块 " + s.totalBlocks() + " 个；销毁/放置间隔 " + dev.carpetlitematicaai.PrinterSettings.placeDelayTicks()
+                + " tick；" + (dev.carpetlitematicaai.PrinterSettings.verifyEachLayer() ? "逐层校验开启" : "逐层校验关闭")
+                + "；红石防护 " + (dev.carpetlitematicaai.PrinterSettings.redstoneSafety() ? "开启" : "关闭")
+                + "；流体权限 " + (dev.carpetlitematicaai.PrinterSettings.allowFluid() ? "开启" : "关闭"));
+        if (job.supplyPos() != null) reply(ctx, "补给点：" + job.supplyPos().toShortString());
+        if (!s.warnings().isEmpty()) reply(ctx, "注意：投影含 " + s.warnings().size() + " 条加载警告/不支持项，status 会显示无法还原的方块");
+        reply(ctx, "提示：主控假人需在打印区域附近（区块会按目标动态加载）；不要同时用 /player 控制这个假人。");
+    }
+
+    private static int supply(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        BlockPos pos = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        boolean applied = PrinterManager.setSupply(name, pos);
+        PrinterJob job = PrinterManager.getJob(name);
+        ServerLevel level = job != null ? job.level() : ctx.getSource().getLevel();
+        boolean container = level.isLoaded(pos) && level.getBlockEntity(pos) instanceof Container;
+        reply(ctx, (applied ? "已设置假人 " + name + " 当前任务的补给点 " : "已暂存假人 " + name + " 的补给点（start 时生效）")
+                + "：" + pos.toShortString());
+        reply(ctx, container ? "该坐标当前是容器。" : "警告：该坐标当前不是已加载的容器（箱子/潜影盒）；补货时会再次检查。");
+        return 1;
+    }
+
+    private static int verify(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        PrinterJob job = PrinterManager.getJob(name);
+        if (job == null) {
+            error(ctx, "假人 " + name + " 没有打印任务");
+            return 0;
+        }
+        Integer layerY = null;
+        try {
+            layerY = ctx.getArgument("layerY", Integer.class);
+        } catch (IllegalArgumentException ignored) {
+        }
+        Integer requested = layerY;
+        try {
+            if (layerY != null) {
+                // 优先按世界 Y 解释；若明显越界但落在 [0, sizeY-1]，则视为相对层索引
+                int minY = job.anchor().getY();
+                int maxY = minY + job.schematic().sizeY() - 1;
+                if (layerY < minY || layerY > maxY) {
+                    if (layerY >= 0 && layerY < job.schematic().sizeY()) {
+                        requested = minY + layerY;
+                        reply(ctx, "输入 " + layerY + " 不在世界 Y 范围，按相对层索引解释为 Y=" + requested);
+                    }
+                }
+            }
+            PrinterJob.VerifyReport report = job.verifyManually(requested);
+            String where = report.layerIndex() < 0 ? "全部层" : ("层 " + (report.layerIndex() + 1)
+                    + " (Y=" + (job.anchor().getY() + report.layerIndex()) + ")");
+            reply(ctx, "校验 " + name + " 的" + where + "：HARD=" + report.hard() + "，SOFT=" + report.soft());
+            for (String sample : report.samples()) reply(ctx, "  - " + sample);
+            reply(ctx, "注：校验会跳过仍在等待/明确延后的目标；最终完成判定会再看全部目标。");
+            return report.hard() == 0 ? 1 : 0;
+        } catch (Exception e) {
+            error(ctx, "校验失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int status(CommandContext<CommandSourceStack> ctx, String name) {
+        if (name != null) {
+            PrinterJob job = PrinterManager.getJob(name);
+            if (job == null) {
+                error(ctx, "假人 " + name + " 没有打印任务");
+                return 0;
+            }
+            for (String line : job.statusLines()) reply(ctx, line);
+            return 1;
+        }
+        if (PrinterManager.loadedSchematic() == null) {
+            reply(ctx, "尚未加载投影。使用 /fakeplayerprint load <file>；投影目录：" + PrinterManager.schematicsDir());
+            if (PrinterManager.schematicsDir() != null && Files.isDirectory(PrinterManager.schematicsDir())) {
+                List<String> files = PrinterManager.listSchematics();
+                reply(ctx, files.isEmpty() ? "投影目录为空。" : "可用文件：" + String.join(", ", files.stream().limit(10).toList())
+                        + (files.size() > 10 ? " ..." : ""));
+            }
+        } else {
+            LitematicSchematic s = PrinterManager.loadedSchematic();
+            reply(ctx, "当前投影：'" + s.name() + "'（" + PrinterManager.loadedFileName() + "），"
+                    + s.sizeX() + "×" + s.sizeY() + "×" + s.sizeZ() + "，非空气方块 " + s.totalBlocks());
+            reply(ctx, "红石：" + String.join("；", PrinterManager.loadedAnalysis().warnings()));
+            if (!PrinterManager.previewNote().isBlank()) reply(ctx, "流体：" + PrinterManager.previewNote());
+        }
+        if (PrinterManager.jobs().isEmpty()) {
+            reply(ctx, "没有打印任务。");
+        } else {
+            reply(ctx, "任务列表：");
+            for (PrinterJob job : PrinterManager.jobs()) {
+                List<String> lines = job.statusLines();
+                reply(ctx, "  - " + job.playerName() + "：" + lines.get(0) + (lines.size() > 1 ? "；" + lines.get(1) : ""));
+            }
+        }
+        return 1;
+    }
+
+    private static int pauseResume(CommandContext<CommandSourceStack> ctx, boolean resume) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        boolean ok = resume ? PrinterManager.resumeJob(name) : PrinterManager.pauseJob(name);
+        if (!ok) {
+            error(ctx, "无法" + (resume ? "恢复" : "暂停") + " " + name + "：没有对应的" + (resume ? "已暂停" : "运行中") + "任务");
+            return 0;
+        }
+        reply(ctx, (resume ? "已恢复 " : "已暂停 ") + name + " 的打印任务");
+        return 1;
+    }
+
+    private static int stop(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        PrinterJob job = PrinterManager.getJob(name);
+        if (job != null && job.state() != PrinterJob.State.DONE && job.state() != PrinterJob.State.DONE_WITH_WARNINGS
+                && job.state() != PrinterJob.State.BLOCKED) {
+            reply(ctx, "任务在完成前被停止；临时脚手架会被立即回收，动态区块票据也会释放。");
+        }
+        if (!PrinterManager.stopJob(name)) {
+            error(ctx, "假人 " + name + " 没有打印任务");
+            return 0;
+        }
+        reply(ctx, "已停止并移除假人 " + name + " 的打印任务");
+        return 1;
+    }
+}

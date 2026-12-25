@@ -1,0 +1,23 @@
+package dev.carpetlitematicaai;
+
+/**
+ * 所有 Carpet 规则的统一读取入口。对间隔做 clamp，避免配置文件被手改成负数/超大值。
+ */
+public final class PrinterSettings {
+    private PrinterSettings() {}
+
+    public static boolean enabled() { return PrinterRules.fakeplayerPrinterEnabled; }
+    public static boolean allowMove() { return PrinterRules.fakeplayerPrinterAllowMove; }
+    public static boolean allowPlace() { return PrinterRules.fakeplayerPrinterAllowPlace; }
+    public static boolean allowBreak() { return PrinterRules.fakeplayerPrinterAllowBreak; }
+    public static boolean allowFluid() { return PrinterRules.fakeplayerPrinterAllowFluid; }
+    public static boolean allowScaffold() { return PrinterRules.fakeplayerPrinterAllowScaffold; }
+    public static boolean allowRestock() { return PrinterRules.fakeplayerPrinterAllowRestock; }
+    public static boolean verifyEachLayer() { return PrinterRules.fakeplayerPrinterVerifyEachLayer; }
+    public static boolean redstoneSafety() { return PrinterRules.fakeplayerPrinterRedstoneSafety; }
+    public static boolean hopperSafeScaffold() { return PrinterRules.fakeplayerPrinterHopperSafeScaffold; }
+
+    public static int placeDelayTicks() {
+        return Math.max(0, Math.min(100, PrinterRules.fakeplayerPrinterPlaceDelayTicks));
+    }
+}
