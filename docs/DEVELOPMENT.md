@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.1-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.1-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.2-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.2-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。
@@ -54,9 +54,16 @@ src/main/java/dev/carpetlitematicaai/
 ├── print/
 │   ├── PrinterManager.java           全局投影/任务/补给点管理
 │   ├── PrinterJob.java               主状态机
+│   ├── BuildOrder.java               构建顺序枚举
+│   ├── BuildScheduler.java           目标范围、连通簇与 BFS 顺序
 │   ├── ScaffoldManager.java          脚手架塔生命周期
+│   ├── ScaffoldTracker.java          脚手架坐标/目标关联/抖动历史
 │   ├── MaterialHelper.java           材料统计/消耗/补给
 │   └── HopperSafety.java             漏斗和漏斗矿车探测
+├── region/
+│   ├── RegionSelection.java          服务器当前框选、模式与投影原点
+│   ├── RegionClip.java               子区域局部坐标裁剪范围
+│   └── RegionManager.java            全局选区入口
 └── command/
     └── FakeplayerPrintCommand.java   Brigadier 指令
 ```
@@ -86,9 +93,25 @@ src/main/java/dev/carpetlitematicaai/
    - 未放置的支撑、流体风险、侦测器输入未就绪 → SOFT 等待；
    - 未满足的缺口 → 进入当前目标。
 4. 执行：破坏错误方块 → 走到交互距离 → 放置预期状态。
-5. 没有任何候选时：若存在 HARD 等待就停住等条件变化；否则做层校验/推进；最终阶段做全量验收。
+5. 没有任何候选时：
+   - 存在不可跳过的 HARD 等待（权限关闭等）→ 暂停等待；
+   - `LAYER_ASC` → 跳过暂时性等待后做层校验/推进；被跳过的目标保留在 waitReasons，后续轮次回填；
+   - `NEAREST_FIRST` / `CLUSTER_BFS` → 空闲 20 tick 后进入最终校验；
+   - 最终阶段做全量验收。
 
 所有等待会带原因，`status` 可见。
+
+### 6.2.1 构建调度、区域裁剪与脚手架复用（0.0.2-beta）
+
+- **WaitInfo 可跳过标记**：缺料、暂时无法到达、区块未加载、流体/侦测器延后等 HARD/SOFT 等待标记为 skippable；破坏/放置/移动权限关闭等需要玩家修改规则的 HARD 等待不可跳过。`LAYER_ASC` 的层推进只被不可跳过的 HARD 等待阻挡。
+- **BuildScheduler**：`candidatePositions` 根据顺序决定候选范围（逐层 vs 全局）。`CLUSTER_BFS` 用 26 邻域做连通分量，簇按离假人距离排序，簇内从最近目标开始 BFS；顺序在任务期间保持稳定。
+- **BuildOrder 规则**：`fakeplayerPrinterBuildOrder` 默认 `LAYER_ASC`，每个 tick 重新读取，运行中切换会触发重新扫描。
+- **区域裁剪**：`PrinterJob` 构造时根据 `RegionClip` 生成 scopedTargets；候选、材料统计、进度、手动/自动校验、最终验收都只遍历 scopedTargets。空选区在 `PrinterManager.startJob` 阶段拒绝。
+- **区域模式**：`RegionSelection.Mode.ALIGN` 以选区最小角为锚点打印完整投影；`SUBSET` 以 origin 为投影原点，用选择框裁剪。旧式 `start <假人> <x> <y> <z>` 在 ALIGN 模式保持完整打印，在 SUBSET 模式把显式坐标当作投影原点。
+- **脚手架延迟回收**：目标完成后不再立即 requestTeardown；脚手架保持 READY。下一次选择时，只在假人能直接够到（`INTERACT_REACH = 4.5`）的目标里复用；在 `LAYER_ASC` 下如果当前层已经没有“尚未等待、但够不到”的目标，会保留脚手架跨过层校验/推进，下一层仍可直接复用；没有可达目标且（或）当前层还有够不到的目标、脚手架占用目标位置、需要去远处或任务结束时回收。
+- **ScaffoldTracker**：记录当前塔的脚手架坐标、服务过的目标、释放时间与抖动重建次数；同一柱位 240 tick 内重建会写 WARN 日志，并给新塔 40–160 tick 的保留窗口（仅在无可达目标时生效，避免抖动）。
+- **防止脚手架占用目标**：`ServerPathfinder.findTowerBase` 增加 forbidden 谓词；脚手架候选柱体的每一格都不能是 scoped 投影目标。
+- **漏斗安全拆除**：`HopperSafety.nearHopperForScaffold` 检查曼哈顿距离 3 内和正下方 5 格柱体内的漏斗/漏斗矿车，按原有谨慎模式逐个贴身拆除。
 
 ### 6.3 破坏
 
@@ -249,7 +272,7 @@ src/main/java/dev/carpetlitematicaai/
 | 测试 | 设置 | 结果 |
 |---|---|---|
 | 规则注册 | `/carpet` | 出现 `[Litematica AI]` 分类；`fakeplayerPrinterEnabled` 等规则可读写 |
-| 命令树 | `/help fakeplayerprint` | 8 个子命令都是根级兄弟节点 |
+| 命令树 | `/help fakeplayerprint` | 0.0.1 的 8 个基础命令为根级兄弟节点；0.0.2 新增 `pos1` / `pos2` / `region` |
 | 自制投影加载 | `test_small.litematic` | 3×2×3、11 个非空气方块，0 个不可还原 |
 | 真实投影加载 | `Unnamed.litematic`（整合包中真实文件） | 40×21×5、3667 个可打印非空气方块、17 条侦测器链（最长 27）、76 个越界索引按空气处理；未运行该超大投影 |
 | 低处打印 | 3×2×3 平台 + 楼梯/玻璃 | 放置 11、破坏 0、HARD=0、SOFT=0，`output=test_small` 检查楼梯方向正确 |
@@ -264,7 +287,9 @@ src/main/java/dev/carpetlitematicaai/
 | 支撑依赖 | 墙面火把贴在旁边石头 | 只放置 2、破坏 0；火把状态 `facing=east` 正确 |
 | 暂停/恢复/停止 | 高处打印中 | 暂停后假人落地并保持位置；恢复后继续；停止后脚手架被清理 |
 
-这些测试在开发服里对核心实现执行；**没有**在最终打包的 jar 上重新跑完整回归。最后的收尾改动只是把 `moisture/age/stage/snowy` 归入 SOFT、补充紧急停止时的落点保护与 README，不改变上述主要路径。构建后请按 16.2 再跑一次最小冒烟测试。
+这些测试在 0.0.1-beta 期间对核心实现执行；**没有**在最终打包的 jar 上重新跑完整回归。最后的收尾改动只是把 `moisture/age/stage/snowy` 归入 SOFT、补充紧急停止时的落点保护与 README，不改变上述主要路径。构建后请按 16.2 再跑一次最小冒烟测试。
+
+> **0.0.2-beta 注意**：上面是 0.0.1-beta 的回归记录。0.0.2-beta 已通过 `./gradlew build`，并在无头开发服（1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）完成新功能冒烟：规则与指令注册、选区 ALIGN/SUBSET、三种构建顺序完成 `test_small` 11/11、高空 9 格脚手架连续服务 10 个目标并在完成后清理。尚未完成完整回归，详见 16.3。
 
 ### 16.2 最小冒烟测试（推荐）
 
@@ -284,6 +309,32 @@ src/main/java/dev/carpetlitematicaai/
 
 4. 看 `status` 是否到“完成：放置 11”；再用 `/execute if block` 检查楼梯和玻璃。
 5. 复现脚手架：把 `start` 的 Y 改成平台上方 10 格，确认会搭脚手架并在完成后清除。
+
+### 16.3 0.0.2-beta 新增功能验证
+
+已执行的冒烟结果：`fakeplayerPrinterBuildOrder` 三个值均可注册和切换；`pos1`/`pos2`/`region info`/`origin`/`mode subset`/`preview` 正常；ALIGN 选区启动与 SUBSET 裁剪启动均完成（测试 `test_small` 时 SUBSET 为 4/11 目标）；高空测试中 9 格脚手架平台连续服务 10 个目标，完成后无脚手架残留，修复跨层复用后未再出现同一柱位重建告警。以下为可重复的人工验证步骤：
+
+**A. 构建顺序与跳过回填**
+
+1. 加载一个至少 3 层、同层有多个目标的小投影，假人放在附近。
+2. 分别执行 `/carpet fakeplayerPrinterBuildOrder LAYER_ASC`、`NEAREST_FIRST`、`CLUSTER_BFS`，用 `status` 确认显示“构建顺序”，并观察移动路径差异。
+3. 在 `LAYER_ASC` 下故意让同层一个目标缺料或无法到达：确认其它同层目标继续放置，`status` 显示该目标仍在等待；补料或挪近假人后应回填。
+4. 用火把/红石粉等需要支撑的方块验证：在 `NEAREST_FIRST` / `CLUSTER_BFS` 下也不会先于支撑方块被放置。
+
+**B. 脚手架复用**
+
+1. 在高处同一工作区放多个相邻目标，假人准备 32+ 个 `minecraft:scaffolding`。
+2. 用 `start` 启动，观察只搭一次塔并连续放置多个目标；`status` 的脚手架行应出现“已服务 N 个目标”。
+3. 等该区域完成或脚手架挡住目标后，再确认逐格安全拆除；附近放漏斗测试漏斗中不出现脚手架。
+4. 在短时间内重复触发同一柱位，检查日志中是否出现“提高该脚手架的保留优先级”的 WARN。
+
+**C. 框选、对齐与子区域**
+
+1. 执行 `pos1` / `pos2`，确认 `region info` 显示边界、尺寸、体积、与投影尺寸是否匹配。
+2. `region preview` 应出现绿色粒子边框；`pos1/pos2` 不写坐标时取玩家当前位置。
+3. 对齐模式执行 `start Builder`：聊天栏应显示投影覆盖范围、子区域裁剪关闭；与本模组坐标计算核对边界。
+4. 切到 `region mode subset`，设置 `region origin`，再执行 `start Builder`：只处理选区内目标；确认选区外方块不变，`status` 显示子区域目标和 `scopedTotal`。
+5. 检查非法情况：`SUBSET` 缺少原点、选区与假人维度不一致、选区与投影无交集，均应给出明确错误而不是启动偏移。
 
 ### 16.4 测试辅助文件
 

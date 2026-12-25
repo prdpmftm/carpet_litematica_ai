@@ -61,13 +61,28 @@ public final class ServerPathfinder {
      * @return 完整的寻路路径（最后一项是基座）；找不到时返回空列表
      */
     public static List<BlockPos> findTowerBase(ServerLevel level, BlockPos startFeet, BlockPos target, int maxHeight) {
+        return findTowerBase(level, startFeet, target, maxHeight, pos -> false);
+    }
+
+    /**
+     * 同 {@link #findTowerBase(ServerLevel, BlockPos, BlockPos, int)}，但禁止脚手架占用
+     * {@code forbidden} 返回 true 的位置（例如尚未放置的投影目标）。
+     */
+    public static List<BlockPos> findTowerBase(ServerLevel level, BlockPos startFeet, BlockPos target,
+                                               int maxHeight, Predicate<BlockPos> forbidden) {
         if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
-        Predicate<BlockPos> isTowerBase = pos -> isTowerBase(level, pos, target, maxHeight);
+        Predicate<BlockPos> isTowerBase = pos -> isTowerBase(level, pos, target, maxHeight, forbidden);
         return search(level, startFeet, isTowerBase, target, 16, Math.max(24, maxHeight + 2));
     }
 
     public static boolean isTowerBase(ServerLevel level, BlockPos feet, BlockPos target, int maxHeight) {
+        return isTowerBase(level, feet, target, maxHeight, pos -> false);
+    }
+
+    public static boolean isTowerBase(ServerLevel level, BlockPos feet, BlockPos target, int maxHeight,
+                                      Predicate<BlockPos> forbidden) {
         if (!isStandable(level, feet)) return false;
+        if (forbidden.test(feet)) return false;
         int dx = feet.getX() - target.getX();
         int dz = feet.getZ() - target.getZ();
         if (dx == 0 && dz == 0) return false;
@@ -77,6 +92,7 @@ public final class ServerPathfinder {
         // 多检查目标上方一格，给起跳放最后一块脚手架留出头部空间；
         // 目标本身在相邻列，不会被这一列上的脚手架覆盖。
         for (int y = feet.getY(); y <= target.getY() + 1; y++) {
+            if (forbidden.test(new BlockPos(feet.getX(), y, feet.getZ()))) return false;
             if (!level.isLoaded(new BlockPos(feet.getX(), y, feet.getZ()))) return false;
             if (!level.getBlockState(new BlockPos(feet.getX(), y, feet.getZ())).isAir()) return false;
         }

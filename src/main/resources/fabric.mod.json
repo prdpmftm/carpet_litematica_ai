@@ -3,7 +3,7 @@
   "id": "carpet_litematica_ai",
   "version": "${version}",
   "name": "Carpet Litematica AI",
-  "description": "让 Carpet 假人像 Baritone 一样理解 Litematica 投影：逐层打印、流体防冲毁、红石防误触、漏斗安全拆脚手架与逐层校验。",
+  "description": "让 Carpet 假人理解 Litematica 投影：多策略调度、逐层打印、区域框选、流体防冲毁、红石防误触、漏斗安全拆脚手架与校验。",
   "authors": ["carpet_litematica_ai contributors"],
   "license": "MIT",
   "environment": "*",

@@ -9,13 +9,18 @@ import com.mojang.brigadier.suggestion.SuggestionProvider;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
+import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.print.PrinterJob;
 import dev.carpetlitematicaai.print.PrinterManager;
+import dev.carpetlitematicaai.region.RegionClip;
+import dev.carpetlitematicaai.region.RegionManager;
+import dev.carpetlitematicaai.region.RegionSelection;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -72,10 +77,39 @@ public final class FakeplayerPrintCommand {
         root.then(Commands.literal("start")
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
                         .suggests(FAKE_PLAYERS)
+                        .executes(FakeplayerPrintCommand::startFromRegion)
                         .then(Commands.argument("x", IntegerArgumentType.integer())
                                 .then(Commands.argument("y", IntegerArgumentType.integer())
                                         .then(Commands.argument("z", IntegerArgumentType.integer())
                                                 .executes(FakeplayerPrintCommand::start))))));
+
+        root.then(Commands.literal("pos1")
+                .executes(ctx -> setPosHere(ctx, true))
+                .then(Commands.argument("x", IntegerArgumentType.integer())
+                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                .then(Commands.argument("z", IntegerArgumentType.integer())
+                                        .executes(ctx -> setPosCoords(ctx, true))))));
+
+        root.then(Commands.literal("pos2")
+                .executes(ctx -> setPosHere(ctx, false))
+                .then(Commands.argument("x", IntegerArgumentType.integer())
+                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                .then(Commands.argument("z", IntegerArgumentType.integer())
+                                        .executes(ctx -> setPosCoords(ctx, false))))));
+
+        root.then(Commands.literal("region")
+                .then(Commands.literal("info").executes(FakeplayerPrintCommand::regionInfo))
+                .then(Commands.literal("clear").executes(FakeplayerPrintCommand::regionClear))
+                .then(Commands.literal("preview").executes(FakeplayerPrintCommand::regionPreview))
+                .then(Commands.literal("mode")
+                        .then(Commands.literal("align").executes(ctx -> regionMode(ctx, RegionSelection.Mode.ALIGN)))
+                        .then(Commands.literal("subset").executes(ctx -> regionMode(ctx, RegionSelection.Mode.SUBSET))))
+                .then(Commands.literal("origin")
+                        .executes(FakeplayerPrintCommand::originInfo)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .executes(FakeplayerPrintCommand::originSet))))));
 
         root.then(Commands.literal("supply")
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
@@ -155,7 +189,7 @@ public final class FakeplayerPrintCommand {
             for (String warning : s.warnings().stream().skip(1).limit(2).toList()) {
                 reply(ctx, "  - " + warning);
             }
-            reply(ctx, "将投影放到 " + PrinterManager.schematicsDir() + " 后，使用 /fakeplayerprint start <假人> <最小角x> <最小角y> <最小角z>");
+            reply(ctx, "使用 /fakeplayerprint pos1 / pos2 框选后，/fakeplayerprint start <假人> 可直接定位；也可以 start <假人> <最小角x> <最小角y> <最小角z> 显式指定锚点");
             return 1;
         } catch (Exception e) {
             error(ctx, "加载失败：" + e.getMessage());
@@ -170,8 +204,32 @@ public final class FakeplayerPrintCommand {
                 IntegerArgumentType.getInteger(ctx, "y"),
                 IntegerArgumentType.getInteger(ctx, "z"));
         try {
-            PrinterJob job = PrinterManager.startJob(name, anchor);
+            RegionSelection sel = RegionManager.selection();
+            LitematicSchematic s = PrinterManager.loadedSchematic();
+            if (s == null) {
+                throw new IllegalArgumentException("请先使用 /fakeplayerprint load <file> 加载投影");
+            }
+            RegionClip clip = null;
+            if (!sel.complete() && sel.mode() == RegionSelection.Mode.SUBSET) {
+                throw new IllegalArgumentException("子区域模式需要完整选区；请先用 pos1 / pos2 框选，或切回 /fakeplayerprint region mode align");
+            }
+            if (sel.complete() && sel.mode() == RegionSelection.Mode.SUBSET) {
+                ServerLevel fakeLevel = requireFakeLevel(ctx, name);
+                if (!sel.matchesDimension(fakeLevel)) {
+                    throw new IllegalArgumentException("选区与假人不在同一维度；请在假人所在维度重新框选");
+                }
+                clip = sel.clipFor(s, anchor);
+                if (clip == null) {
+                    throw new IllegalArgumentException("选区与按该锚点放置的投影没有交集");
+                }
+            }
+            PrinterJob job = PrinterManager.startJob(name, anchor, clip);
             responseStart(ctx, job, anchor);
+            if (clip != null) {
+                reply(ctx, "子区域打印：显式坐标作为投影原点，选区裁剪已开启");
+            } else if (sel.complete() && sel.mode() == RegionSelection.Mode.ALIGN) {
+                reply(ctx, "使用显式锚点按完整投影打印；当前选区为对齐定位模式，不参与裁剪");
+            }
             return 1;
         } catch (Exception e) {
             error(ctx, "启动失败：" + e.getMessage());
@@ -179,17 +237,288 @@ public final class FakeplayerPrintCommand {
         }
     }
 
+    private static int startFromRegion(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        try {
+            LitematicSchematic s = PrinterManager.loadedSchematic();
+            if (s == null) {
+                throw new IllegalArgumentException("请先使用 /fakeplayerprint load <file> 加载投影");
+            }
+            RegionSelection sel = RegionManager.selection();
+            if (!sel.complete()) {
+                throw new IllegalArgumentException("没有完整选区；请先用 /fakeplayerprint pos1 与 pos2 框选，或使用 start <假人> <x> <y> <z>");
+            }
+            ServerLevel fakeLevel = requireFakeLevel(ctx, name);
+            if (!sel.matchesDimension(fakeLevel)) {
+                throw new IllegalArgumentException("选区与假人不在同一维度；请在假人所在维度重新框选");
+            }
+            BlockPos anchor;
+            RegionClip clip;
+            if (sel.mode() == RegionSelection.Mode.ALIGN) {
+                anchor = sel.min();
+                clip = null;
+            } else {
+                if (sel.origin() == null) {
+                    throw new IllegalArgumentException("子区域模式需要投影原点：/fakeplayerprint region origin <x> <y> <z>，或使用 start <假人> <x> <y> <z> 指定原点");
+                }
+                anchor = sel.origin();
+                clip = sel.clipFor(s, anchor);
+                if (clip == null) {
+                    throw new IllegalArgumentException("选区与投影范围没有交集");
+                }
+            }
+            PrinterJob job = PrinterManager.startJob(name, anchor, clip);
+            responseStart(ctx, job, anchor);
+            if (sel.mode() == RegionSelection.Mode.ALIGN) {
+                boolean matches = sel.sizeX() == s.sizeX() && sel.sizeY() == s.sizeY() && sel.sizeZ() == s.sizeZ();
+                reply(ctx, "对齐定位：选区最小角作为投影原点；选区尺寸 " + sel.sizeX() + "×" + sel.sizeY() + "×" + sel.sizeZ()
+                        + (matches ? "，与投影尺寸一致" : "，与投影尺寸不同（仍按完整投影打印）"));
+            } else {
+                reply(ctx, "子区域打印：投影原点 " + sel.origin().toShortString() + "，只打印/校验选区内目标");
+            }
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "启动失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static ServerLevel requireFakeLevel(CommandContext<CommandSourceStack> ctx, String name) {
+        ServerPlayer player = ctx.getSource().getServer().getPlayerList().getPlayerByName(name);
+        if (player == null) {
+            throw new IllegalArgumentException("找不到玩家 " + name + "；请先用 Carpet 的 /player " + name + " spawn 生成假人");
+        }
+        if (!(player instanceof EntityPlayerMPFake)) {
+            throw new IllegalArgumentException(name + " 不是 Carpet 假人（EntityPlayerMPFake）");
+        }
+        return (ServerLevel) player.level();
+    }
+
     private static void responseStart(CommandContext<CommandSourceStack> ctx, PrinterJob job, BlockPos anchor) {
         LitematicSchematic s = job.schematic();
+        BlockPos max = anchor.offset(s.sizeX() - 1, s.sizeY() - 1, s.sizeZ() - 1);
         reply(ctx, "假人 " + job.playerName() + " 开始打印 '" + s.name() + "'，锚点 " + anchor.toShortString()
                 + "（投影最小角），尺寸 " + s.sizeX() + "×" + s.sizeY() + "×" + s.sizeZ());
-        reply(ctx, "目标方块 " + s.totalBlocks() + " 个；销毁/放置间隔 " + dev.carpetlitematicaai.PrinterSettings.placeDelayTicks()
-                + " tick；" + (dev.carpetlitematicaai.PrinterSettings.verifyEachLayer() ? "逐层校验开启" : "逐层校验关闭")
-                + "；红石防护 " + (dev.carpetlitematicaai.PrinterSettings.redstoneSafety() ? "开启" : "关闭")
+        reply(ctx, "投影覆盖范围：" + boundsText(anchor, max) + "；朝向：不旋转");
+        var order = dev.carpetlitematicaai.PrinterSettings.buildOrder();
+        reply(ctx, "构建顺序：" + order.name()
+                + (order.usesLayers()
+                ? "（逐层校验" + (dev.carpetlitematicaai.PrinterSettings.verifyEachLayer() ? "开启" : "关闭") + "）"
+                : "（全局顺序，最终全量校验）")
+                + "；销毁/放置间隔 " + dev.carpetlitematicaai.PrinterSettings.placeDelayTicks()
+                + " tick；红石防护 " + (dev.carpetlitematicaai.PrinterSettings.redstoneSafety() ? "开启" : "关闭")
                 + "；流体权限 " + (dev.carpetlitematicaai.PrinterSettings.allowFluid() ? "开启" : "关闭"));
+        RegionClip clip = job.regionClip();
+        if (clip != null) {
+            reply(ctx, "子区域裁剪：开启；局部范围 " + clip.describeLocal()
+                    + "，世界范围 " + boundsText(anchor.offset(clip.minLocal()), anchor.offset(clip.maxLocal()))
+                    + "；本次目标 " + job.scopedTotal() + "/" + s.totalBlocks());
+        } else {
+            reply(ctx, "子区域裁剪：关闭；本次目标 " + s.totalBlocks() + " 个");
+        }
         if (job.supplyPos() != null) reply(ctx, "补给点：" + job.supplyPos().toShortString());
         if (!s.warnings().isEmpty()) reply(ctx, "注意：投影含 " + s.warnings().size() + " 条加载警告/不支持项，status 会显示无法还原的方块");
         reply(ctx, "提示：主控假人需在打印区域附近（区块会按目标动态加载）；不要同时用 /player 控制这个假人。");
+    }
+
+    private static String boundsText(BlockPos min, BlockPos max) {
+        return "[" + min.getX() + ".." + max.getX() + ", "
+                + min.getY() + ".." + max.getY() + ", "
+                + min.getZ() + ".." + max.getZ() + "]";
+    }
+
+    private static int setPosHere(CommandContext<CommandSourceStack> ctx, boolean first) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            error(ctx, "只有玩家才能用当前位置设置选区点；请提供 x y z 坐标");
+            return 0;
+        }
+        setSelectionPoint(ctx, first, (ServerLevel) player.level(), player.blockPosition());
+        return 1;
+    }
+
+    private static int setPosCoords(CommandContext<CommandSourceStack> ctx, boolean first) {
+        ServerLevel level = ctx.getSource().getLevel();
+        BlockPos pos = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        setSelectionPoint(ctx, first, level, pos);
+        return 1;
+    }
+
+    private static void setSelectionPoint(CommandContext<CommandSourceStack> ctx, boolean first,
+                                          ServerLevel level, BlockPos pos) {
+        RegionSelection sel = RegionManager.selection();
+        sel.setPoint(level.dimension(), first, pos);
+        reply(ctx, "已设置 pos" + (first ? "1" : "2") + "：" + pos.toShortString()
+                + "（维度 " + level.dimension().identifier() + "）");
+        if (sel.complete()) {
+            reply(ctx, "当前选区：" + boundsText(sel.min(), sel.max())
+                    + "，尺寸 " + sel.sizeX() + "×" + sel.sizeY() + "×" + sel.sizeZ()
+                    + "，模式 " + modeText(sel.mode()));
+        } else {
+            reply(ctx, "选区尚未完整，还需要设置 " + (sel.pos1() == null ? "pos1" : "pos2"));
+        }
+    }
+
+    private static String modeText(RegionSelection.Mode mode) {
+        return mode == RegionSelection.Mode.ALIGN ? "对齐定位" : "子区域裁剪";
+    }
+
+    private static int regionInfo(CommandContext<CommandSourceStack> ctx) {
+        RegionSelection sel = RegionManager.selection();
+        if (sel.dimension() == null) {
+            reply(ctx, "尚未设置选区。使用 /fakeplayerprint pos1 与 pos2 框选。");
+            return 1;
+        }
+        reply(ctx, "选区维度：" + sel.dimension().identifier());
+        reply(ctx, "pos1：" + (sel.pos1() == null ? "未设置" : sel.pos1().toShortString())
+                + "；pos2：" + (sel.pos2() == null ? "未设置" : sel.pos2().toShortString()));
+        reply(ctx, "选区模式：" + modeText(sel.mode())
+                + "；投影原点：" + (sel.origin() == null ? "未设置" : sel.origin().toShortString()));
+        if (!sel.complete()) {
+            reply(ctx, "选区尚未完整，还需要设置 " + (sel.pos1() == null ? "pos1" : "pos2"));
+            return 1;
+        }
+        reply(ctx, "范围：" + boundsText(sel.min(), sel.max())
+                + "；尺寸：" + sel.sizeX() + "×" + sel.sizeY() + "×" + sel.sizeZ()
+                + "；体积：" + sel.volume() + "；朝向：不旋转");
+
+        LitematicSchematic s = PrinterManager.loadedSchematic();
+        if (s == null) {
+            reply(ctx, "尚未加载投影，无法比较尺寸或统计选区内目标。");
+            return 1;
+        }
+        boolean matches = sel.sizeX() == s.sizeX() && sel.sizeY() == s.sizeY() && sel.sizeZ() == s.sizeZ();
+        reply(ctx, "已加载投影尺寸：" + s.sizeX() + "×" + s.sizeY() + "×" + s.sizeZ()
+                + (matches ? "（与选区尺寸匹配）" : "（与选区尺寸不匹配）"));
+        BlockPos anchor;
+        if (sel.mode() == RegionSelection.Mode.SUBSET) {
+            anchor = sel.origin();
+            if (anchor == null) {
+                reply(ctx, "子区域模式需要投影原点：/fakeplayerprint region origin <x> <y> <z>，或使用 start <假人> <x> <y> <z>");
+                return 1;
+            }
+        } else {
+            anchor = sel.min();
+        }
+        BlockPos projectionMax = anchor.offset(s.sizeX() - 1, s.sizeY() - 1, s.sizeZ() - 1);
+        reply(ctx, "投影覆盖范围（按该原点）：" + boundsText(anchor, projectionMax));
+        reply(ctx, "选区内投影目标方块：" + countTargets(sel, anchor, s)
+                + (sel.mode() == RegionSelection.Mode.SUBSET ? "（子区域裁剪将只处理这些目标）" : "（对齐定位仍打印完整投影）"));
+        return 1;
+    }
+
+    private static int regionClear(CommandContext<CommandSourceStack> ctx) {
+        RegionManager.reset();
+        reply(ctx, "已清空选区，并恢复对齐定位模式。");
+        return 1;
+    }
+
+    private static int regionPreview(CommandContext<CommandSourceStack> ctx) {
+        RegionSelection sel = RegionManager.selection();
+        if (!sel.complete()) {
+            error(ctx, "选区尚未完整，无法预览。请先用 pos1 / pos2 框选。");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(sel.dimension());
+        if (level == null) {
+            error(ctx, "选区所在维度尚未加载");
+            return 0;
+        }
+        drawSelectionBox(level, sel.min(), sel.max());
+        if (sel.origin() != null) {
+            BlockPos origin = sel.origin();
+            level.sendParticles(ParticleTypes.END_ROD, origin.getX() + 0.5, origin.getY() + 0.5, origin.getZ() + 0.5,
+                    3, 0.1, 0.1, 0.1, 0.0);
+        }
+        reply(ctx, "已发送选区边框粒子（绿色）；投影原点（若已设置）用 END_ROD 标记。");
+        return 1;
+    }
+
+    private static int regionMode(CommandContext<CommandSourceStack> ctx, RegionSelection.Mode mode) {
+        RegionSelection sel = RegionManager.selection();
+        sel.setMode(mode);
+        if (mode == RegionSelection.Mode.ALIGN) {
+            reply(ctx, "选区模式：对齐定位。start <假人> 会使用选区最小角作为投影原点，打印完整投影。");
+        } else {
+            reply(ctx, "选区模式：子区域裁剪。start <假人> 只打印选区内目标；请先设置 pos1/pos2 与 region origin，或使用 start <假人> <x> <y> <z> 指定投影原点。");
+        }
+        return 1;
+    }
+
+    private static int originInfo(CommandContext<CommandSourceStack> ctx) {
+        RegionSelection sel = RegionManager.selection();
+        if (sel.origin() == null) {
+            reply(ctx, "尚未设置投影原点。使用 /fakeplayerprint region origin <x> <y> <z>。");
+        } else {
+            reply(ctx, "投影原点：" + sel.origin().toShortString() + "（维度 "
+                    + (sel.dimension() == null ? "未知" : sel.dimension().identifier()) + "）");
+        }
+        return 1;
+    }
+
+    private static int originSet(CommandContext<CommandSourceStack> ctx) {
+        RegionSelection sel = RegionManager.selection();
+        ServerLevel level = ctx.getSource().getLevel();
+        if (sel.dimension() != null && !sel.matchesDimension(level)) {
+            error(ctx, "选区与投影原点必须在同一维度；请先在当前维度重新框选");
+            return 0;
+        }
+        BlockPos pos = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        sel.setOrigin(level.dimension(), pos);
+        reply(ctx, "已设置投影原点：" + pos.toShortString() + "（用于子区域裁剪；可用 region mode subset 启用）");
+        return 1;
+    }
+
+    private static int countTargets(RegionSelection sel, BlockPos anchor, LitematicSchematic s) {
+        int count = 0;
+        for (BlockTarget target : s.targets().values()) {
+            BlockPos world = s.toWorld(anchor, target);
+            if (sel.contains(world)) count++;
+        }
+        return count;
+    }
+
+    private static void drawSelectionBox(ServerLevel level, BlockPos min, BlockPos max) {
+        List<Integer> xs = sampleAxis(min.getX(), max.getX());
+        List<Integer> ys = sampleAxis(min.getY(), max.getY());
+        List<Integer> zs = sampleAxis(min.getZ(), max.getZ());
+        int[] yCorners = {min.getY(), max.getY()};
+        int[] zCorners = {min.getZ(), max.getZ()};
+        int[] xCorners = {min.getX(), max.getX()};
+        for (int x : xs) {
+            for (int y : yCorners) {
+                for (int z : zCorners) sendParticle(level, x, y, z);
+            }
+        }
+        for (int y : ys) {
+            for (int x : xCorners) {
+                for (int z : zCorners) sendParticle(level, x, y, z);
+            }
+        }
+        for (int z : zs) {
+            for (int x : xCorners) {
+                for (int y : yCorners) sendParticle(level, x, y, z);
+            }
+        }
+    }
+
+    private static List<Integer> sampleAxis(int min, int max) {
+        List<Integer> values = new ArrayList<>();
+        int step = Math.max(1, (max - min) / 64);
+        for (int v = min; v <= max; v += step) values.add(v);
+        if (values.isEmpty() || values.get(values.size() - 1) != max) values.add(max);
+        return values;
+    }
+
+    private static void sendParticle(ServerLevel level, int x, int y, int z) {
+        level.sendParticles(ParticleTypes.HAPPY_VILLAGER,
+                x + 0.5, y + 0.5, z + 0.5, 1, 0.0, 0.0, 0.0, 0.0);
     }
 
     private static int supply(CommandContext<CommandSourceStack> ctx) {

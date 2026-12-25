@@ -1,5 +1,7 @@
 package dev.carpetlitematicaai;
 
+import dev.carpetlitematicaai.print.BuildOrder;
+
 /**
  * 所有 Carpet 规则的统一读取入口。对间隔做 clamp，避免配置文件被手改成负数/超大值。
  */
@@ -16,6 +18,10 @@ public final class PrinterSettings {
     public static boolean verifyEachLayer() { return PrinterRules.fakeplayerPrinterVerifyEachLayer; }
     public static boolean redstoneSafety() { return PrinterRules.fakeplayerPrinterRedstoneSafety; }
     public static boolean hopperSafeScaffold() { return PrinterRules.fakeplayerPrinterHopperSafeScaffold; }
+
+    public static BuildOrder buildOrder() {
+        return BuildOrder.parse(PrinterRules.fakeplayerPrinterBuildOrder);
+    }
 
     public static int placeDelayTicks() {
         return Math.max(0, Math.min(100, PrinterRules.fakeplayerPrinterPlaceDelayTicks));

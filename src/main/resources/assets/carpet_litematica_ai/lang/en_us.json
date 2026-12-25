@@ -20,6 +20,8 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterRedstoneSafety.desc": "Analyze observer chains and defer trigger sources until their inputs are ready.",
   "carpet_litematica_ai.rule.fakeplayerPrinterHopperSafeScaffold.name": "Printer Hopper Safe Scaffold",
   "carpet_litematica_ai.rule.fakeplayerPrinterHopperSafeScaffold.desc": "Remove temporary scaffold one block at a time near hoppers and hopper minecarts.",
+  "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "Printer Build Order",
+  "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC: bottom-up layers; NEAREST_FIRST: nearest target first; CLUSTER_BFS: connected clusters with BFS order.",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "Printer Place Delay",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "Ticks between place/break actions (0-100)."
 }

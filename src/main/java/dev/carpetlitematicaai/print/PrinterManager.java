@@ -9,6 +9,8 @@ import dev.carpetlitematicaai.analysis.RedstoneAnalyzer;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicParser;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.region.RegionClip;
+import dev.carpetlitematicaai.region.RegionManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -48,6 +50,7 @@ public final class PrinterManager {
         loadedAnalysis = null;
         loadedFileName = "";
         previewNote = "";
+        RegionManager.reset();
         schematicsDir = s.getServerDirectory().resolve("config").resolve(CarpetLitematicaAiMod.MOD_ID).resolve("schematics");
         try {
             Files.createDirectories(schematicsDir);
@@ -67,6 +70,7 @@ public final class PrinterManager {
         }
         JOBS.clear();
         PENDING_SUPPLY.clear();
+        RegionManager.reset();
     }
 
     public static void tick(MinecraftServer s) {
@@ -183,6 +187,10 @@ public final class PrinterManager {
     }
 
     public static PrinterJob startJob(String playerName, BlockPos anchor) throws IOException {
+        return startJob(playerName, anchor, null);
+    }
+
+    public static PrinterJob startJob(String playerName, BlockPos anchor, RegionClip clip) throws IOException {
         if (server == null) throw new IOException("服务器尚未启动");
         if (loadedSchematic == null) throw new IOException("请先使用 /fakeplayerprint load <file> 加载投影");
         ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
@@ -207,9 +215,12 @@ public final class PrinterManager {
         if (anchor.getX() + loadedSchematic.sizeX() - 1 > 30_000_000 || anchor.getZ() + loadedSchematic.sizeZ() - 1 > 30_000_000) {
             throw new IOException("打印范围超出世界边界");
         }
+        if (clip != null && clip.targets(loadedSchematic).isEmpty()) {
+            throw new IOException("选区内没有可打印的投影目标方块");
+        }
 
         BlockPos supply = PENDING_SUPPLY.remove(playerName);
-        PrinterJob job = new PrinterJob(playerName, loadedSchematic, loadedAnalysis, level, anchor, supply);
+        PrinterJob job = new PrinterJob(playerName, loadedSchematic, loadedAnalysis, level, anchor, supply, clip);
         // 清理该假人正在进行的其它 Carpet ActionPack 动作，避免两套控制器抢同一个 forward/jump 输入
         try {
             ((ServerPlayerInterface) fake).getActionPack().stopAll();

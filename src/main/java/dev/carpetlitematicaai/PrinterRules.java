@@ -43,6 +43,12 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterHopperSafeScaffold = true;
 
+    // 注意：Carpet 会把带 COMMAND 分类的 String 规则当成命令权限等级（ops/true/false/0-4）校验，
+    // 所以这个枚举型字符串规则只放进模组自己的分类。
+    @Rule(categories = {CATEGORY},
+            options = {"LAYER_ASC", "NEAREST_FIRST", "CLUSTER_BFS"})
+    public static String fakeplayerPrinterBuildOrder = "LAYER_ASC";
+
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
             options = {"0", "1", "2", "4", "8", "10", "20"})
     public static int fakeplayerPrinterPlaceDelayTicks = 2;

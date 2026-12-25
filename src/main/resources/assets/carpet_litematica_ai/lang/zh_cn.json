@@ -20,6 +20,8 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterRedstoneSafety.desc": "分析侦测器链，延后触发源直到其输入方块就位。",
   "carpet_litematica_ai.rule.fakeplayerPrinterHopperSafeScaffold.name": "漏斗安全拆脚手架",
   "carpet_litematica_ai.rule.fakeplayerPrinterHopperSafeScaffold.desc": "在漏斗/漏斗矿车附近逐个拆除脚手架并让掉落物直接进背包。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "打印顺序",
+  "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC：从下往上逐层；NEAREST_FIRST：最近目标优先；CLUSTER_BFS：按连通簇推进。",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "放置间隔 tick",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "每次放置/破坏之间的 tick 数（0-100）。"
 }

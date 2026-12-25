@@ -44,9 +44,9 @@ public final class CarpetLitematicaAiExtension implements CarpetExtension {
 
     @Override
     public Map<String, String> canHasTranslations(String lang) {
-        // 从本模组 jar 的 assets 中读取语言表，并转换成 Carpet 附加包使用的键格式：
-        // rule.<name>.name / rule.<name>.desc / category.<category>。
-        // Carpet 会再统一加上 "carpet." 前缀。
+        // 从本模组 jar 的 assets 中读取语言表，并转换成 Carpet 主规则管理器使用的
+        // 完整键格式：carpet.rule.<name>.name / carpet.rule.<name>.desc / carpet.category.<category>。
+        // 这些规则解析进 Carpet 主管理器，所以前缀固定为 carpet.。
         Map<String, String> source = Translations.getTranslationFromResourcePath(
                 "assets/carpet_litematica_ai/lang/" + lang + ".json");
         if (source == null || source.isEmpty()) {
@@ -57,7 +57,7 @@ public final class CarpetLitematicaAiExtension implements CarpetExtension {
         String prefix = CarpetLitematicaAiMod.MOD_ID + ".";
         for (Map.Entry<String, String> entry : source.entrySet()) {
             String key = entry.getKey();
-            if (key.startsWith(prefix)) key = key.substring(prefix.length());
+            if (key.startsWith(prefix)) key = "carpet." + key.substring(prefix.length());
             result.put(key, entry.getValue());
         }
         return result;
@@ -65,6 +65,6 @@ public final class CarpetLitematicaAiExtension implements CarpetExtension {
 
     @Override
     public String version() {
-        return "0.0.1-beta";
+        return "0.0.2-beta";
     }
 }

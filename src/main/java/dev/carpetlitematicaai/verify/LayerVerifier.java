@@ -14,6 +14,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 逐层原理图校验：逐方块比较方块 ID 与全部 BlockState 属性。
@@ -37,9 +38,18 @@ public final class LayerVerifier {
     public static List<Mismatch> verifyLayer(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
                                              int layer, Set<BlockPos> deferredFluids,
                                              Set<BlockPos> deferredRedstone) {
+        return verifyLayer(level, schematic, anchor, layer, deferredFluids, deferredRedstone, target -> true);
+    }
+
+    /** 带目标过滤的逐层校验，用于子区域打印只检查选区内目标。 */
+    public static List<Mismatch> verifyLayer(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
+                                             int layer, Set<BlockPos> deferredFluids,
+                                             Set<BlockPos> deferredRedstone,
+                                             Predicate<BlockTarget> included) {
         List<Mismatch> result = new ArrayList<>();
         for (BlockTarget target : schematic.targetsInLayer(layer)) {
             BlockPos rel = target.relativePos();
+            if (!included.test(target)) continue;
             if (deferredFluids.contains(rel) || deferredRedstone.contains(rel)) continue;
             Mismatch mismatch = check(level, schematic, anchor, target);
             if (mismatch != null) result.add(mismatch);
@@ -49,9 +59,17 @@ public final class LayerVerifier {
 
     public static List<Mismatch> verifyAll(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
                                            Set<BlockPos> deferredFluids, Set<BlockPos> deferredRedstone) {
+        return verifyAll(level, schematic, anchor, deferredFluids, deferredRedstone, target -> true);
+    }
+
+    /** 带目标过滤的全量校验。 */
+    public static List<Mismatch> verifyAll(ServerLevel level, LitematicSchematic schematic, BlockPos anchor,
+                                           Set<BlockPos> deferredFluids, Set<BlockPos> deferredRedstone,
+                                           Predicate<BlockTarget> included) {
         List<Mismatch> result = new ArrayList<>();
         for (BlockTarget target : schematic.targets().values()) {
             BlockPos rel = target.relativePos();
+            if (!included.test(target)) continue;
             if (deferredFluids.contains(rel) || deferredRedstone.contains(rel)) continue;
             Mismatch mismatch = check(level, schematic, anchor, target);
             if (mismatch != null) result.add(mismatch);
