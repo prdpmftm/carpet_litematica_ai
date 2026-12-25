@@ -4,6 +4,7 @@
 
 - 模组 ID：`carpet_litematica_ai`
 - 运行环境：Minecraft 1.21.11、Fabric Loader ≥ 0.18.2、Fabric API ≥ 0.140.0、Carpet 1.4.194+（同版本 1.21.11）
+- 模组性质：服务端逻辑，客户端无需安装
 - 编译期只额外依赖 `libs/carpet.jar`；**不依赖 Litematica 或 Baritone 的运行时代码**
 - 无 Mixin；只使用 Carpet 公开 API、Fabric 命令注册和 Minecraft 1.21.11 服务端 API
 - 许可证：MIT
@@ -57,6 +58,14 @@
 - Fabric Loader ≥ 0.18.2
 
 Litematica 和 Baritone 不是运行时前置；投影文件仍由 Litematica 生成。
+
+**服务端 / 客户端说明**
+
+- 本模组是纯服务端逻辑：Carpet 规则、命令、投影解析、寻路、区块票据都在服务端执行；没有客户端入口、渲染或网络包。客户端不需要安装，也不依赖 Litematica/Baritone 的运行时代码。
+- `fabric.mod.json` 的 `environment` 保持 `*`。这是为了让单人和局域网的内置服务端也能加载本模组；若改成 `server`，Fabric 不会在客户端加载它，**单人和局域网也会失效**。
+- 单人：放进 `mods/`，由游戏内置服务端加载。
+- 多人：服务端必须安装本模组 + Fabric API + Carpet；客户端不用装。
+- 投影文件读取的是服务端目录，不是客户端本地的 Litematica 投影。
 
 ### 2.3 放置投影
 
