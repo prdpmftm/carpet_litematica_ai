@@ -3,7 +3,7 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.2--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.3--beta-orange?style=flat-square)
 
 **让 Carpet 假人看懂 Litematica 投影，从底层开始自动施工。**
 
@@ -11,7 +11,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 > 这不是 Baritone 的整包移植。它只重写了与“投影打印”相关的服务端逻辑，不依赖 Litematica 或 Baritone 的运行时代码，**客户端无需安装**。
 
-> **当前版本：`0.0.2-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **当前版本：`0.0.3-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -27,7 +27,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 - **🪜 自动脚手架复用**：够不到高处方块时逐格搭脚手架；同一工作区还有待放方块时保留并复用，不再“放一块拆一次”，最后再统一回收。
 - **📦 自动补货**：材料不足时前往指定箱子/放置的潜影盒取料（每个任务一个补给点）。
 - **🛡️ 漏斗安全拆脚手架**：漏斗或漏斗矿车附近会逐个、贴身拆除，物品直接进假人背包，尽量不掉进漏斗。
-- **🧭 服务端寻路**：使用 Carpet 假人的服务端动作驱动，自己走路、跳跃、靠近目标，不依赖客户端 Baritone。
+- **🧭 服务端寻路与防卡死**：使用 Carpet 假人的服务端动作驱动，自己走路、跳跃、靠近目标，不依赖客户端 Baritone；起跳/搭脚手架前会校验头顶净空，遇到头顶阻挡或位移停滞会自动绕行、临时延后（`DEFERRED_REACH`）并先打印其它可达方块，不再原地顶头卡死。
 - **🧩 精细权限开关**：按移动、放置、破坏、流体、脚手架、补货、校验、红石安全等分别控制。
 - **🤝 对其它 Carpet 附加包友好**：无 Mixin，规则有独立分类，不占用 `/player` 子命令。
 
@@ -66,7 +66,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 1. 安装模组
 
-从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.2-beta.jar`，放进服务端的 `mods/`，并确认已安装：
+从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.3-beta.jar`，放进服务端的 `mods/`，并确认已安装：
 
 - Fabric API
 - Carpet（1.21.11 对应版本）
@@ -171,7 +171,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 | `/fakeplayerprint region preview` | 用粒子显示选区边框（投影原点另用 END_ROD 标记） |
 | `/fakeplayerprint region mode align` | 对齐定位：选区最小角作为投影原点，打印完整投影 |
 | `/fakeplayerprint region mode subset` | 子区域裁剪：只处理选区内目标 |
-| `/fakeplayerprint region origin <x> <y> <z>` | 设置子区域模式的投影原点 |
+| `/fakeplayerprint region origin [x y z]` | 查看或设置子区域模式的投影原点 |
 | `/fakeplayerprint start <假人>` | 按当前选区启动：ALIGN 用选区最小角；SUBSET 用已设置的投影原点并裁剪 |
 | `/fakeplayerprint start <假人> <x> <y> <z>` | 把已加载投影分配给假人，起点为投影最小角 |
 | `/fakeplayerprint supply <假人> <x> <y> <z>` | 设置自动补货容器坐标（箱子、陷阱箱、放置的潜影盒等） |
@@ -264,20 +264,29 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 - 生存模式下会统计假人背包里的材料；缺料且允许补货、已设置补给点时会去容器取出当前需要的数量。
 - 只取当前缺口对应的物品，不会顺手清空箱子；补给后仍有缺口会继续重试，直到成功或阻塞。
 
-### 寻路与区块
+### 寻路、防顶头与区块
 
-- 假人通过服务端动作真实行走、跳跃；目标超出可搜索范围、被挡住或需要跨越未加载区块时会等待/失败，把假人放近通常能解决。
+- 假人通过服务端动作真实行走、跳跃；起跳和向上搭脚手架前会严格检查头顶净空（`feet + 2`），不会在天花板正下方原地反复顶头。
+- 多目标可选时，会适当降低假人正上方 1–2 格目标的当前优先级，减少提前把自己封在屋顶下方的概率；若目标方块与假人自身位置重合，会先尝试在交互半径内让位到替代站位。
+- 当某个目标因头顶受阻、位移停滞或脚手架无法起跳而暂时不可达时，会自动标记为延后可达（`DEFERRED_REACH`），立即切换打印其它可达方块，等冷却结束或假人换位后再自动回填。
+- 目标超出可搜索范围或需要跨越未加载区块时会等待/延后，把假人放近通常能解决。
 - 任务会为投影目标所在区块申请临时区块加载票据，任务结束或停止时释放。
 
 ---
 
-## ❓ 常见问题
+## ❓ 常见问题与排查
+
+**假人在低矮红石空间或天花板下方被头上方块挡住怎么办？**
+本模组会在起跳和搭脚手架前校验头顶净空，不会在头顶被挡时原地死循环；若连续移动受阻，会自动把该目标标为 `DEFERRED_REACH`（在 `/fakeplayerprint status` 中显示为“延后可达”），先去打印周边其它可达方块，换位后再回来补齐。如果机器内部非常狭窄、所有外围角度都被堵死导致最终仍有未达目标，建议：
+- 临时切换构建顺序（如 `/carpet fakeplayerPrinterBuildOrder NEAREST_FIRST` 或 `CLUSTER_BFS`），让假人从外围顺着结构推进；
+- 用 `/fakeplayerprint pos1`、`pos2` 配合 `/fakeplayerprint region mode subset` 把密集区域拆分成若干子区域分段打印；
+- 或手动将假人传送到外围开阔可站立位置，让它从侧面/上方补完剩余方块。
 
 **启动后找不到玩家 X / 命令提示找不到假人？**
 先执行 `/player X spawn`；本模组不会自动创建假人。生成后等待 1–2 个 tick 再执行打印命令。
 
 **提示“无法到达 / 寻路超时”？**
-把假人传送到打印区附近，或检查中间是否被挡。目标在高处时确认已开启脚手架，并给假人准备 `minecraft:scaffolding`。`/fakeplayerprint status` 会显示等待项。
+把假人传送到打印区附近，或检查中间是否被挡。目标在高处时确认已开启脚手架，并给假人准备 `minecraft:scaffolding`。`/fakeplayerprint status` 会显示等待项和延后可达项。
 
 **一直提示“缺料”？**
 - 生存模式需要材料在假人背包；
@@ -305,7 +314,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 当前进度
 
-这是 `0.0.2-beta` 测试版本。0.0.2-beta 已在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：新规则与指令注册、选区对齐/子区域打印、三种构建顺序完成 `test_small`（11/11），以及高空脚手架连续服务 10 个目标并在完成后安全清理。尚未完成完整回归：`LAYER_ASC` 的缺料/不可达跳过回填、漏斗附近拆除、流体与侦测器在 0.0.2-beta 下没有重新全跑；最终打包 jar 也尚未再跑一遍完整回归。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+这是 `0.0.3-beta` 测试版本，基于 `0.0.2-beta` 重点修复了假人被头上方块挡住后原地顶头卡死停止打印的问题，并补全了头部净空校验、替代站位让位与 `DEFERRED_REACH` 临时延后回填机制。`0.0.2-beta` 已在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：新规则与指令注册、选区对齐/子区域打印、三种构建顺序完成 `test_small`（11/11），以及高空脚手架连续服务 10 个目标并在完成后安全清理。`0.0.3-beta` 的头顶阻挡修复及完整回归建议先在测试存档中验证。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ### 已知限制
 
@@ -357,8 +366,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 发布产物：
 
-- `build/libs/carpet_litematica_ai-0.0.2-beta.jar`
-- `build/libs/carpet_litematica_ai-0.0.2-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.3-beta.jar`
+- `build/libs/carpet_litematica_ai-0.0.3-beta-sources.jar`
 
 `libs/carpet.jar` 只用于编译和开发服，不会打进模组 jar。项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment `1.21.11:2025.12.20`。
 

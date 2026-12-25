@@ -32,6 +32,7 @@ public final class ScaffoldManager {
     public static final int MAX_TOWER_HEIGHT = 48;
     private static final int BASE_TIMEOUT = 2400;
     private static final int JUMP_TIMEOUT = 80;
+    private static final int MAX_JUMP_RETRIES = 3;
     private static final int TEARDOWN_TIMEOUT = 1200;
 
     private Phase phase = Phase.IDLE;
@@ -45,6 +46,7 @@ public final class ScaffoldManager {
     private int currentTopY = -1;
     private boolean jumpIssued;
     private boolean awaitingLanding;
+    private int jumpRetries;
     private int phaseTicks;
     private int cooldown;
     private String error;
@@ -156,6 +158,7 @@ public final class ScaffoldManager {
         this.phaseTicks = 0;
         this.jumpIssued = false;
         this.awaitingLanding = false;
+        this.jumpRetries = 0;
         this.cooldown = 0;
         this.tracked = true;
         this.lastGameTime = level.getGameTime();
@@ -202,6 +205,7 @@ public final class ScaffoldManager {
             phaseTicks = 0;
             jumpIssued = false;
             awaitingLanding = false;
+            jumpRetries = 0;
             return;
         }
         if (status == ServerNavigator.Status.NO_PATH) {
@@ -217,6 +221,9 @@ public final class ScaffoldManager {
                 phaseTicks = 0;
                 jumpIssued = false;
                 awaitingLanding = false;
+                jumpRetries = 0;
+            } else if (phaseTicks > JUMP_TIMEOUT) {
+                fail("脚手架搭顶后未能稳妥站立");
             }
             return;
         }
@@ -231,6 +238,7 @@ public final class ScaffoldManager {
                 buildY++;
                 awaitingLanding = false;
                 jumpIssued = false;
+                jumpRetries = 0;
                 phaseTicks = 0;
                 if (buildY > topBlockY) {
                     phase = Phase.READY;
@@ -252,6 +260,7 @@ public final class ScaffoldManager {
                 return;
             }
             if (!level.getBlockState(current.above()).isAir()
+                    || !ServerPathfinder.isHeadClearForJump(level, current)
                     || !level.getBlockState(current.above(2)).isAir()
                     || !level.getBlockState(current.above(3)).isAir()) {
                 fail("脚手架上方缺少跳跃空间");
@@ -270,6 +279,11 @@ public final class ScaffoldManager {
         // 已经在空中：等待假人跳到足够高，使脚下方这一格已经腾空
         if (player.getY() < current.getY() + 0.95) {
             if (player.onGround()) {
+                jumpRetries++;
+                if (jumpRetries >= MAX_JUMP_RETRIES) {
+                    fail("脚手架起跳受阻（头顶或周边阻挡），无法上升");
+                    return;
+                }
                 // 没跳起来/已落地，下一 tick 重新起跳
                 jumpIssued = false;
                 phaseTicks = 0;
@@ -388,6 +402,7 @@ public final class ScaffoldManager {
         phase = Phase.IDLE;
         jumpIssued = false;
         awaitingLanding = false;
+        jumpRetries = 0;
         phaseTicks = 0;
         cooldown = 0;
     }

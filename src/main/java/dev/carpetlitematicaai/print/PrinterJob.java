@@ -1,6 +1,7 @@
 package dev.carpetlitematicaai.print;
 
 import carpet.patches.EntityPlayerMPFake;
+import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.analysis.FluidSimulator;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
@@ -60,13 +61,16 @@ public final class PrinterJob {
         RUNNING, PAUSED, DONE, DONE_WITH_WARNINGS, BLOCKED
     }
 
-    private enum WaitKind { SOFT, HARD }
+    private enum WaitKind { SOFT, HARD, DEFERRED_REACH }
     private record WaitInfo(WaitKind kind, String message, boolean skippable) {}
-    private record Candidate(BlockPos rel, int priority, double distanceSq) {}
+    private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq) {}
 
     private static final int MAX_TICKETS = 512;
     private static final int MAX_ACTIONS_PER_TARGET = 10;
     private static final int TICKET_RADIUS = 1;
+    private static final int DEFERRED_REACH_COOLDOWN = 60;
+    private static final int DEFERRED_REACH_MOVED_COOLDOWN = 15;
+    private static final int ACTIVE_STALL_TIMEOUT = 1200;
 
     private static final TicketType PRINT_TICKET = new TicketType(0L,
             TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
@@ -108,6 +112,7 @@ public final class PrinterJob {
     private final Map<BlockPos, WaitInfo> waitReasons = new LinkedHashMap<>();
     private final Map<BlockPos, String> hardBlocked = new LinkedHashMap<>();
     private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
+    private final Map<BlockPos, BlockPos> deferredReachFrom = new HashMap<>();
     private final Map<BlockPos, Integer> targetAttempts = new HashMap<>();
     private final Map<BlockPos, String> deferredFluidSummaries = new LinkedHashMap<>();
     private final Set<BlockPos> softPending = new LinkedHashSet<>();
@@ -301,9 +306,20 @@ public final class PrinterJob {
         List<Candidate> candidates = new ArrayList<>();
         softPending.clear();
         Item restockSuggestion = null;
+        BlockPos playerFeet = player.blockPosition();
 
         for (BlockPos rel : rels) {
-            if (retryAfter.getOrDefault(rel, 0) > tickCount) continue;
+            int waitUntil = retryAfter.getOrDefault(rel, 0);
+            if (waitUntil > tickCount) {
+                WaitInfo existingWait = waitReasons.get(rel);
+                BlockPos deferredPos = deferredReachFrom.get(rel);
+                boolean movedAway = existingWait != null
+                        && existingWait.kind() == WaitKind.DEFERRED_REACH
+                        && deferredPos != null
+                        && deferredPos.distSqr(playerFeet) >= 4.0
+                        && tickCount >= waitUntil - (DEFERRED_REACH_COOLDOWN - DEFERRED_REACH_MOVED_COOLDOWN);
+                if (!movedAway) continue;
+            }
             if (hardBlocked.containsKey(rel)) continue;
             BlockTarget target = schematic.targets().get(rel);
             if (target == null) continue;
@@ -433,9 +449,13 @@ public final class PrinterJob {
                 }
             }
 
+            int dx = world.getX() - playerFeet.getX();
+            int dy = world.getY() - playerFeet.getY();
+            int dz = world.getZ() - playerFeet.getZ();
+            boolean overhead = (dx == 0 && dz == 0 && dy >= 1 && dy <= 2);
             int priority = observer ? 3 : (target.fluidSource() ? 2 : 1);
             double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
-            candidates.add(new Candidate(rel, priority, distance));
+            candidates.add(new Candidate(rel, priority, overhead, distance));
         }
 
         if (candidates.isEmpty()) {
@@ -463,10 +483,12 @@ public final class PrinterJob {
         if (order == BuildOrder.CLUSTER_BFS) {
             orderComparator = Comparator.comparingInt((Candidate c) -> scheduler.clusterRank(c.rel()))
                     .thenComparingInt(Candidate::priority)
+                    .thenComparing(Candidate::overhead)
                     .thenComparingInt(c -> scheduler.bfsRank(c.rel()))
                     .thenComparingDouble(Candidate::distanceSq);
         } else {
             orderComparator = Comparator.comparingInt(Candidate::priority)
+                    .thenComparing(Candidate::overhead)
                     .thenComparingDouble(Candidate::distanceSq);
         }
         candidates.sort(orderComparator);
@@ -598,7 +620,7 @@ public final class PrinterJob {
             return;
         }
         if (scaffoldError != null) {
-            clearActive(rel, WaitKind.HARD, scaffoldError);
+            deferReach(rel, player, scaffoldError);
             return;
         }
         if (pendingAbort) {
@@ -673,17 +695,22 @@ public final class PrinterJob {
         }
 
         if (!navigator.withinInteractReach(world)) {
+            if (scaffolds.isReady()) {
+                // 在临时脚手架上够不到目标：先安全回收脚手架并延后该目标，避免在塔顶盲目移动
+                deferReach(rel, player, "当前脚手架位置够不到目标，先安全回收绕行");
+                return;
+            }
             if (!PrinterSettings.allowMove()) {
                 abortActive(rel, WaitKind.HARD, "移动权限关闭（fakeplayerPrinterAllowMove=false）");
                 return;
             }
-            if (tickCount - activeSinceTick > 2400) {
-                retryAfter.put(rel, tickCount + 40);
-                abortActive(rel, WaitKind.HARD, "寻路超时");
+            if (tickCount - activeSinceTick > ACTIVE_STALL_TIMEOUT) {
+                deferReach(rel, player, "寻路超时");
                 return;
             }
             ServerNavigator.Status status = navigator.tickTowards(level, world);
             if (status == ServerNavigator.Status.NO_PATH) {
+                String navReason = navigator.lastFailureReason();
                 if (PrinterSettings.allowScaffold() && scaffolds.isIdle()) {
                     if (scaffolds.startToward(level, player, navigator, world,
                             pos -> {
@@ -695,15 +722,31 @@ public final class PrinterJob {
                         return;
                     }
                     String error = scaffolds.takeError();
-                    retryAfter.put(rel, tickCount + 60);
-                    clearActive(rel, WaitKind.HARD, "无法到达，且脚手架不可用：" + (error == null ? "未知原因" : error));
+                    String detail = (navReason == null || navReason.isBlank()) ? "无法到达" : navReason;
+                    deferReach(rel, player, detail + "，且脚手架不可用：" + (error == null ? "未知原因" : error));
                     return;
                 }
-                retryAfter.put(rel, tickCount + 40);
-                abortActive(rel, WaitKind.HARD, "无法到达（可把假人放到附近或开启脚手架）");
+                deferReach(rel, player, (navReason == null || navReason.isBlank())
+                        ? "无法到达（可把假人放到附近或开启脚手架）" : navReason);
                 return;
             }
             if (status != ServerNavigator.Status.ARRIVED) return;
+        }
+
+        // 若将要放置的实体方块正好与假人当前脚部/头部重合，先尝试让位到交互半径内的替代站位，避免把自己封进方块内
+        if (!obstacle && scaffolds.isIdle() && PrinterSettings.allowMove() && target.state() != null
+                && !target.state().getCollisionShape(level, world).isEmpty()) {
+            BlockPos playerFeet = player.blockPosition();
+            if (world.equals(playerFeet) || world.equals(playerFeet.above())) {
+                ServerNavigator.Status stepStatus = navigator.tickTowardsExcluding(level, world, Set.of(playerFeet));
+                if (stepStatus == ServerNavigator.Status.MOVING || stepStatus == ServerNavigator.Status.WAITING) {
+                    return;
+                }
+                if (stepStatus == ServerNavigator.Status.NO_PATH) {
+                    deferReach(rel, player, "目标占据当前站位且无法让位");
+                    return;
+                }
+            }
         }
 
         navigator.stop();
@@ -800,6 +843,21 @@ public final class PrinterJob {
         activeTarget = null;
         stopNavigation();
         setWait(rel, kind, message);
+    }
+
+    /**
+     * 当目标因头顶受阻、位移停滞或脚手架无法起跳而暂时不可达时，将其标记为 DEFERRED_REACH，
+     * 立即切去处理其它可达方块；等冷却结束或假人位置明显变化后再重试。
+     */
+    private void deferReach(BlockPos rel, ServerPlayer player, String reason) {
+        String msg = (reason == null || reason.isBlank()) ? "头顶受阻/暂时不可达" : reason;
+        retryAfter.put(rel, tickCount + DEFERRED_REACH_COOLDOWN);
+        if (player != null) {
+            deferredReachFrom.put(rel, player.blockPosition().immutable());
+        }
+        CarpetLitematicaAiMod.LOGGER.info("假人 {} 暂时延后目标 {}（DEFERRED_REACH）：{}",
+                playerName, rel.toShortString(), msg);
+        abortActive(rel, WaitKind.DEFERRED_REACH, "暂时不可达：" + msg);
     }
 
     // ------------------------------------------------------------------
@@ -1201,7 +1259,7 @@ public final class PrinterJob {
      * 的等待仍然会暂停任务。
      */
     private static boolean isSkippable(WaitKind kind, String message) {
-        if (kind == WaitKind.SOFT) return true;
+        if (kind == WaitKind.SOFT || kind == WaitKind.DEFERRED_REACH) return true;
         return !(message.contains("权限关闭")
                 || message.contains("无法破坏")
                 || message.contains("服务器拒绝")
@@ -1210,6 +1268,7 @@ public final class PrinterJob {
 
     private void clearWait(BlockPos rel) {
         waitReasons.remove(rel);
+        deferredReachFrom.remove(rel);
     }
 
     // ------------------------------------------------------------------
@@ -1331,9 +1390,11 @@ public final class PrinterJob {
                         .forEach(e -> lines.add("  - " + e.getKey().toShortString() + " " + e.getValue()));
             }
             long hardWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.HARD).count();
-            long softWaits = waitReasons.size() - hardWaits;
-            if (hardWaits + softWaits > 0) {
-                lines.add("等待项：HARD=" + hardWaits + "，SOFT=" + softWaits);
+            long softWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.SOFT).count();
+            long deferredWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.DEFERRED_REACH).count();
+            if (hardWaits + softWaits + deferredWaits > 0) {
+                lines.add("等待项：HARD=" + hardWaits + "，SOFT=" + softWaits
+                        + (deferredWaits > 0 ? "，延后可达=" + deferredWaits : ""));
                 waitReasons.entrySet().stream().limit(3)
                         .forEach(e -> lines.add("  - " + e.getKey().toShortString() + " " + e.getValue().message()));
             }
