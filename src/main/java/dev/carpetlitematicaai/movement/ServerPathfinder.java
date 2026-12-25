@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -41,10 +42,26 @@ public final class ServerPathfinder {
      */
     public static List<BlockPos> findPath(ServerLevel level, BlockPos startFeet, BlockPos target) {
         if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
-        if (withinReachFromFeet(startFeet, target, PATH_GOAL_REACH)) {
+        if (withinReachFromFeet(startFeet, target, PATH_GOAL_REACH) && isStandable(level, startFeet)) {
             return List.of(startFeet);
         }
         return search(level, startFeet, pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH), target, 24, 20);
+    }
+
+    /**
+     * 在目标方块交互半径内搜索替代站位（避开 {@code excludedStandPositions} 及目标方块本身占据的身体格）。
+     */
+    public static List<BlockPos> findPathExcluding(ServerLevel level, BlockPos startFeet, BlockPos target,
+                                                   Set<BlockPos> excludedStandPositions) {
+        if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
+        Predicate<BlockPos> validGoal = pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH)
+                && (excludedStandPositions == null || !excludedStandPositions.contains(pos))
+                && !pos.equals(target)
+                && !pos.above().equals(target);
+        if (validGoal.test(startFeet) && isStandable(level, startFeet)) {
+            return List.of(startFeet);
+        }
+        return search(level, startFeet, validGoal, target, 24, 20);
     }
 
     /** 走到指定脚部格子（用于脚手架基座/精确站位）。 */
@@ -168,21 +185,21 @@ public final class ServerPathfinder {
             if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
                 result.add(new Neighbor(same, 10));
             }
-            // 上一格
-            if (pos.getY() + 1 <= maxY) {
+            // 上一格：起跳前必须保证当前站位头顶正上方（pos.above(2)）无碰撞阻挡，避免原地顶头卡死
+            if (pos.getY() + 1 <= maxY && isHeadClearForJump(level, pos)) {
                 BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
                 if (isStandable(level, up)) {
                     result.add(new Neighbor(up, 16));
                 }
             }
-            // 最多下落三格
+            // 最多下落三格：水平迈出时头部仍在 pos.getY() + 1，落点上方直到 pos.getY() + 1 均需净空
             for (int drop = 1; drop <= 3; drop++) {
                 int ny = pos.getY() - drop;
                 if (ny < minY) break;
                 BlockPos down = new BlockPos(nx, ny, nz);
                 if (!isStandable(level, down)) continue;
                 boolean clear = true;
-                for (int y = ny; y <= pos.getY(); y++) {
+                for (int y = ny; y <= pos.getY() + 1; y++) {
                     if (!isBodySpace(level, new BlockPos(nx, y, nz))) {
                         clear = false;
                         break;
@@ -225,6 +242,11 @@ public final class ServerPathfinder {
         }
         return support.isFaceSturdy(level, belowPos, Direction.UP)
                 || support.is(Blocks.SCAFFOLDING);
+    }
+
+    /** 校验从当前脚部格起跳或向上垫脚手架时，头顶正上方（feet + 2）是否无碰撞阻挡。 */
+    public static boolean isHeadClearForJump(ServerLevel level, BlockPos feet) {
+        return isBodySpace(level, feet.above(2));
     }
 
     public static boolean isBodySpace(ServerLevel level, BlockPos pos) {

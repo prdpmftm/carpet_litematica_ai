@@ -3,11 +3,13 @@ package dev.carpetlitematicaai.movement;
 import carpet.fakes.ServerPlayerInterface;
 import carpet.helpers.EntityPlayerActionPack;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * 用 Carpet 的 {@link EntityPlayerActionPack} 直接驱动假人的前进、冲刺、视角和跳跃输入。
@@ -21,16 +23,25 @@ public final class ServerNavigator {
     public enum Status { ARRIVED, MOVING, WAITING, NO_PATH }
     private enum Mode { REACH, EXACT }
 
+    private static final int NO_MOVE_REPATH_TICKS = 50;
+    private static final int MAX_STUCK_REPATHS = 2;
+    private static final double MIN_PROGRESS_SQR = 0.15 * 0.15;
+
     private final ServerPlayer player;
     private final EntityPlayerActionPack actionPack;
     private List<BlockPos> path = List.of();
     private int index = 0;
     private BlockPos plannedGoal;
     private Mode plannedMode;
+    private Set<BlockPos> excludedStandPositions = Set.of();
     private int repathCooldown = 0;
     private int stuckTicks = 0;
+    private int noMoveTicks = 0;
+    private int stuckRepaths = 0;
+    private Vec3 lastProgressPos;
     private double bestDistance = Double.MAX_VALUE;
     private int failedPathCooldown = 0;
+    private String lastFailureReason = "";
 
     public ServerNavigator(ServerPlayer player) {
         this.player = player;
@@ -39,24 +50,64 @@ public final class ServerNavigator {
 
     /** 朝目标方块移动，直到进入 4.5 格交互距离。 */
     public Status tickTowards(ServerLevel level, BlockPos target) {
+        if (!excludedStandPositions.isEmpty()) {
+            excludedStandPositions = Set.of();
+            path = List.of();
+            index = 0;
+        }
         if (withinInteractReach(target)) {
+            lastFailureReason = "";
             stop();
             return Status.ARRIVED;
         }
         return tickNavigation(level, target, Mode.REACH);
     }
 
+    /** 朝目标方块移动，但避开指定站位格（用于头顶受阻或目标与自身身体重合时重选替代站位）。 */
+    public Status tickTowardsExcluding(ServerLevel level, BlockPos target, Set<BlockPos> excluded) {
+        Set<BlockPos> nextExcluded = (excluded == null || excluded.isEmpty()) ? Set.of() : Set.copyOf(excluded);
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        if (withinInteractReach(target)
+                && !nextExcluded.contains(feet)
+                && !feet.equals(target)
+                && !feet.above().equals(target)) {
+            lastFailureReason = "";
+            stop();
+            return Status.ARRIVED;
+        }
+        if (!nextExcluded.equals(this.excludedStandPositions)) {
+            this.excludedStandPositions = nextExcluded;
+            this.path = List.of();
+            this.index = 0;
+            this.stuckRepaths = 0;
+            this.noMoveTicks = 0;
+            this.stuckTicks = 0;
+        }
+        return tickNavigation(level, target, Mode.REACH);
+    }
+
     /** 精确走到某个脚部格子（脚手架基座）。 */
     public Status tickToCell(ServerLevel level, BlockPos cell) {
+        if (!excludedStandPositions.isEmpty()) {
+            excludedStandPositions = Set.of();
+            path = List.of();
+            index = 0;
+        }
         if (atCell(cell)) {
+            lastFailureReason = "";
             stop();
             return Status.ARRIVED;
         }
         return tickNavigation(level, cell, Mode.EXACT);
     }
 
+    public String lastFailureReason() {
+        return lastFailureReason;
+    }
+
     private Status tickNavigation(ServerLevel level, BlockPos goal, Mode mode) {
         if (!player.isAlive() || player.isSpectator()) {
+            lastFailureReason = "假人不可行动";
             stop();
             return Status.NO_PATH;
         }
@@ -76,6 +127,7 @@ public final class ServerNavigator {
         }
 
         if (isArrived(goal, mode)) {
+            lastFailureReason = "";
             stop();
             return Status.ARRIVED;
         }
@@ -84,14 +136,24 @@ public final class ServerNavigator {
             if (!recompute(level, goal, mode)) return Status.NO_PATH;
         }
 
+        Vec3 currentPos = new Vec3(player.getX(), player.getY(), player.getZ());
+        if (lastProgressPos == null || currentPos.distanceToSqr(lastProgressPos) > MIN_PROGRESS_SQR) {
+            lastProgressPos = currentPos;
+            noMoveTicks = 0;
+        } else {
+            noMoveTicks++;
+        }
+
         BlockPos next = path.get(Math.min(index, path.size() - 1));
         double dx = player.getX() - (next.getX() + 0.5);
         double dz = player.getZ() - (next.getZ() + 0.5);
         double horizontalSq = dx * dx + dz * dz;
-        int feetY = BlockPos.containing(player.getX(), player.getY(), player.getZ()).getY();
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        int feetY = feet.getY();
         boolean atNode = horizontalSq <= 0.45 * 0.45 && Math.abs(player.getY() - next.getY()) < 0.6;
         if (atNode) {
             if (isArrived(goal, mode)) {
+                lastFailureReason = "";
                 stop();
                 return Status.ARRIVED;
             }
@@ -105,10 +167,25 @@ public final class ServerNavigator {
             dz = player.getZ() - (next.getZ() + 0.5);
             horizontalSq = dx * dx + dz * dz;
             stuckTicks = 0;
+            noMoveTicks = 0;
+            stuckRepaths = 0;
             bestDistance = Double.MAX_VALUE;
         }
 
         boolean needsJump = next.getY() > feetY;
+        if (needsJump && !ServerPathfinder.isHeadClearForJump(level, feet)) {
+            // 头顶正上方（feet + 2）有碰撞阻挡：禁止原地反复起跳，立即重算绕行路径
+            stopMovementOnly();
+            stuckRepaths++;
+            repathCooldown = 0;
+            if (stuckRepaths > MAX_STUCK_REPATHS || !recompute(level, goal, mode)) {
+                lastFailureReason = "头顶受阻，无法起跳绕行";
+                stop();
+                return Status.NO_PATH;
+            }
+            return Status.MOVING;
+        }
+
         double distanceSq = horizontalSq + (player.getY() - next.getY()) * (player.getY() - next.getY());
         Vec3 velocity = player.getDeltaMovement();
         double speedSq = velocity.x * velocity.x + velocity.z * velocity.z;
@@ -124,9 +201,18 @@ public final class ServerNavigator {
         } else {
             stuckTicks++;
         }
-        if (stuckTicks > 70) {
+        if (noMoveTicks >= NO_MOVE_REPATH_TICKS || stuckTicks >= NO_MOVE_REPATH_TICKS) {
+            noMoveTicks = 0;
             stuckTicks = 0;
-            if (!recompute(level, goal, mode)) return Status.NO_PATH;
+            stuckRepaths++;
+            if (stuckRepaths > MAX_STUCK_REPATHS || !recompute(level, goal, mode)) {
+                lastFailureReason = !ServerPathfinder.isHeadClearForJump(level, feet)
+                        ? "头顶受阻/暂时不可达"
+                        : "移动受阻/位移停滞";
+                stop();
+                return Status.NO_PATH;
+            }
+            return Status.MOVING;
         }
 
         actionPack.lookAt(new Vec3(next.getX() + 0.5, next.getY() + 1.0, next.getZ() + 0.5));
@@ -138,7 +224,11 @@ public final class ServerNavigator {
     }
 
     private boolean isArrived(BlockPos goal, Mode mode) {
-        return mode == Mode.EXACT ? atCell(goal) : withinInteractReach(goal);
+        if (mode == Mode.EXACT) return atCell(goal);
+        if (!withinInteractReach(goal)) return false;
+        if (excludedStandPositions.isEmpty()) return true;
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        return !excludedStandPositions.contains(feet) && !feet.equals(goal) && !feet.above().equals(goal);
     }
 
     private boolean atCell(BlockPos goal) {
@@ -153,21 +243,30 @@ public final class ServerNavigator {
 
     private boolean recompute(ServerLevel level, BlockPos goal, Mode mode) {
         if (repathCooldown > 0) return false;
-        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        if (!ServerPathfinder.isStandable(level, start)) {
-            if (ServerPathfinder.isStandable(level, start.below())) start = start.below();
-            else if (ServerPathfinder.isStandable(level, start.above())) start = start.above();
-            else return false;
+        BlockPos start = resolveStartFeet(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()));
+        if (start == null) {
+            lastFailureReason = "当前站位空间受阻，无法寻路";
+            return false;
         }
-        List<BlockPos> found = mode == Mode.EXACT
-                ? ServerPathfinder.findPathToCell(level, start, goal)
-                : ServerPathfinder.findPath(level, start, goal);
+        List<BlockPos> found;
+        if (mode == Mode.EXACT) {
+            found = ServerPathfinder.findPathToCell(level, start, goal);
+        } else if (!excludedStandPositions.isEmpty()) {
+            found = ServerPathfinder.findPathExcluding(level, start, goal, excludedStandPositions);
+        } else {
+            found = ServerPathfinder.findPath(level, start, goal);
+        }
         if (found.isEmpty()) {
             plannedGoal = goal;
             plannedMode = mode;
             path = List.of();
             index = 0;
             failedPathCooldown = 20;
+            if (lastFailureReason.isBlank()) {
+                lastFailureReason = !ServerPathfinder.isHeadClearForJump(level, start)
+                        ? "头顶受阻/暂时不可达"
+                        : "寻路无可达路径";
+            }
             stopMovementOnly();
             return false;
         }
@@ -176,17 +275,37 @@ public final class ServerNavigator {
         plannedMode = mode;
         index = path.size() > 1 ? 1 : 0;
         stuckTicks = 0;
+        noMoveTicks = 0;
+        lastProgressPos = new Vec3(player.getX(), player.getY(), player.getZ());
         bestDistance = Double.MAX_VALUE;
         repathCooldown = 5;
+        lastFailureReason = "";
         return true;
+    }
+
+    private static BlockPos resolveStartFeet(ServerLevel level, BlockPos raw) {
+        if (ServerPathfinder.isStandable(level, raw)) return raw;
+        if (ServerPathfinder.isStandable(level, raw.below())) return raw.below();
+        if (ServerPathfinder.isStandable(level, raw.above())) return raw.above();
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos side = raw.relative(dir);
+            if (ServerPathfinder.isStandable(level, side)) return side;
+        }
+        return null;
     }
 
     /** 到达后调用：停止所有移动输入（不取消其它 ActionPack 动作）。 */
     public void stop() {
         plannedGoal = null;
         plannedMode = null;
+        excludedStandPositions = Set.of();
         path = List.of();
         index = 0;
+        stuckTicks = 0;
+        noMoveTicks = 0;
+        stuckRepaths = 0;
+        lastProgressPos = null;
+        bestDistance = Double.MAX_VALUE;
         failedPathCooldown = 0;
         stopMovementOnly();
     }
