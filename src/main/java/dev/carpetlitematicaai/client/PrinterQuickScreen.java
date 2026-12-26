@@ -4,18 +4,28 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
  * 仿 Litematica 风格的快捷操作面板（深色半透明底 + 青蓝细边框 + 顶部分页标签）。
+ * 支持在线假人一键切换、本地投影目录浏览/筛选选择、选区定位与常用 Carpet 规则切换。
  * 所有按钮通过标准 /fakeplayerprint、/player、/carpet 指令驱动服务端，无需额外网络包。
  */
 public final class PrinterQuickScreen extends Screen {
     private enum Tab {
         TASK("任务控制"),
+        SCHEMATICS("投影选择"),
         REGION("选区定位"),
         RULES("规则配置");
 
@@ -23,15 +33,22 @@ public final class PrinterQuickScreen extends Screen {
         Tab(String label) { this.label = label; }
     }
 
+    private static final int SCHEMATICS_PER_PAGE = 6;
+
     private static Tab activeTab = Tab.TASK;
     private static String lastFakeplayer = "Builder";
     private static String lastSchematic = "";
     private static String lastHost = "";
+    private static String lastSearch = "";
 
     private final Screen parent;
     private EditBox fakeplayerBox;
     private EditBox schematicBox;
     private EditBox hostBox;
+    private EditBox searchBox;
+    private List<String> onlinePlayers = List.of();
+    private List<String> allSchematics = List.of();
+    private int schematicPage = 0;
     private String feedback = "提示：点击任意按钮将自动发送对应指令";
 
     private int panelLeft;
@@ -50,19 +67,27 @@ public final class PrinterQuickScreen extends Screen {
 
     @Override
     protected void init() {
-        this.panelWidth = Math.min(396, this.width - 20);
-        this.panelHeight = 236;
+        refreshOnlinePlayers();
+        refreshSchematics();
+
+        // 若仍是默认值且当前有在线假人，自动预选第一个在线假人方便快捷操作
+        if (("Builder".equals(lastFakeplayer) || lastFakeplayer.isEmpty()) && !onlinePlayers.isEmpty()) {
+            lastFakeplayer = onlinePlayers.get(0);
+        }
+
+        this.panelWidth = Math.min(412, this.width - 16);
+        this.panelHeight = 248;
         this.panelLeft = (this.width - panelWidth) / 2;
-        this.panelTop = Math.max(12, (this.height - panelHeight) / 2);
+        this.panelTop = Math.max(10, (this.height - panelHeight) / 2);
 
         int x = panelLeft + 10;
         int innerW = panelWidth - 20;
         int gap = 4;
 
-        // 顶部 Litematica 风格分页标签栏
+        // 顶部 Litematica 风格 4 分页标签栏
         int tabY = panelTop + 24;
-        int tabW = (innerW - gap * 2) / 3;
         Tab[] tabs = Tab.values();
+        int tabW = (innerW - gap * (tabs.length - 1)) / tabs.length;
         for (int i = 0; i < tabs.length; i++) {
             Tab tab = tabs[i];
             int w = (i == tabs.length - 1) ? (innerW - (tabW + gap) * i) : tabW;
@@ -80,56 +105,73 @@ public final class PrinterQuickScreen extends Screen {
         int contentY = tabY + 26;
         switch (activeTab) {
             case TASK -> initTaskTab(x, contentY, innerW, gap);
+            case SCHEMATICS -> initSchematicsTab(x, contentY, innerW, gap);
             case REGION -> initRegionTab(x, contentY, innerW, gap);
             case RULES -> initRulesTab(x, contentY, innerW, gap);
         }
 
         // 底部关闭按钮
-        int closeW = 78;
+        int closeW = 72;
         addRenderableWidget(Button.builder(Component.literal("关闭"), b -> onClose())
                 .bounds(panelLeft + panelWidth - closeW - 10, panelTop + panelHeight - 24, closeW, 18).build());
     }
 
     private void initTaskTab(int x, int y, int innerW, int gap) {
-        int nameW = 92;
-        int loadBtnW = 68;
-        int fileW = innerW - nameW - loadBtnW - gap * 2;
+        // 第 1 行：假人选择器（◀ + 输入框 + ▶）+ 投影选择器（◀ + 输入框 + ▶ + 加载）
+        int arrowW = 16;
+        int nameBoxW = 68;
+        int loadBtnW = 48;
+        int leftBlockW = arrowW + nameBoxW + arrowW;
+        int fileBoxW = innerW - leftBlockW - gap * 2 - arrowW * 2 - loadBtnW;
 
-        fakeplayerBox = new EditBox(this.font, x, y, nameW, 18, Component.literal("假人名"));
+        addRenderableWidget(Button.builder(Component.literal("◀"), b -> cycleFakeplayer(-1))
+                .bounds(x, y, arrowW, 18).build());
+        fakeplayerBox = new EditBox(this.font, x + arrowW, y, nameBoxW, 18, Component.literal("假人名"));
         fakeplayerBox.setMaxLength(32);
         fakeplayerBox.setValue(lastFakeplayer);
         fakeplayerBox.setHint(Component.literal("假人名"));
         fakeplayerBox.setResponder(v -> lastFakeplayer = v.trim());
         addRenderableWidget(fakeplayerBox);
+        addRenderableWidget(Button.builder(Component.literal("▶"), b -> cycleFakeplayer(1))
+                .bounds(x + arrowW + nameBoxW, y, arrowW, 18).build());
 
-        schematicBox = new EditBox(this.font, x + nameW + gap, y, fileW, 18, Component.literal("投影文件名"));
+        int fx = x + leftBlockW + gap;
+        addRenderableWidget(Button.builder(Component.literal("◀"), b -> cycleSchematic(-1))
+                .bounds(fx, y, arrowW, 18).build());
+        schematicBox = new EditBox(this.font, fx + arrowW, y, fileBoxW, 18, Component.literal("投影文件名"));
         schematicBox.setMaxLength(128);
         schematicBox.setValue(lastSchematic);
         schematicBox.setHint(Component.literal("投影文件 (.litematic)"));
         schematicBox.setResponder(v -> lastSchematic = v.trim());
         addRenderableWidget(schematicBox);
+        addRenderableWidget(Button.builder(Component.literal("▶"), b -> cycleSchematic(1))
+                .bounds(fx + arrowW + fileBoxW, y, arrowW, 18).build());
 
-        addRenderableWidget(Button.builder(Component.literal("加载投影"), b -> {
+        addRenderableWidget(Button.builder(Component.literal("加载"), b -> {
             String file = schematicBox.getValue().trim();
             if (file.isEmpty()) {
-                feedback = "请先填写投影文件名";
+                feedback = "请先选择或填写投影文件名（可切到「投影选择」页）";
                 return;
             }
             sendCmd("fakeplayerprint load " + file);
-        }).bounds(x + nameW + gap + fileW + gap, y, loadBtnW, 18).build());
+        }).bounds(fx + arrowW * 2 + fileBoxW + gap, y, loadBtnW, 18).build());
 
-        // 假人准备与协作
+        // 第 2 行：协作主机选择器（输入框 + 选）+ 假人准备按钮
         y += 24;
-        int hostW = 92;
-        int btn3W = (innerW - hostW - gap * 3) / 3;
-        hostBox = new EditBox(this.font, x, y, hostW, 18, Component.literal("协作主机"));
+        int hostBoxW = 76;
+        int pickHostW = 24;
+        hostBox = new EditBox(this.font, x, y, hostBoxW, 18, Component.literal("协作主机"));
         hostBox.setMaxLength(32);
         hostBox.setValue(lastHost);
-        hostBox.setHint(Component.literal("协作主机(选填)"));
+        hostBox.setHint(Component.literal("协作主机"));
         hostBox.setResponder(v -> lastHost = v.trim());
         addRenderableWidget(hostBox);
+        addRenderableWidget(Button.builder(Component.literal("选"), b -> cycleHost())
+                .bounds(x + hostBoxW, y, pickHostW, 18).build());
 
-        int bx = x + hostW + gap;
+        int bx = x + hostBoxW + pickHostW + gap;
+        int remainW = innerW - hostBoxW - pickHostW - gap;
+        int btn3W = (remainW - gap * 2) / 3;
         addRenderableWidget(Button.builder(Component.literal("生成假人"), b -> withFake(n -> sendCmd("player " + n + " spawn")))
                 .bounds(bx, y, btn3W, 18).build());
         addRenderableWidget(Button.builder(Component.literal("传到我这"), b -> withFake(n -> {
@@ -140,15 +182,15 @@ public final class PrinterQuickScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("加入协作"), b -> withFake(n -> {
             String host = hostBox.getValue().trim();
             if (host.isEmpty()) {
-                feedback = "请先填写协作主控假人名";
+                feedback = "请先选择或填写协作主控假人名";
                 return;
             }
             sendCmd("fakeplayerprint join " + n + " " + host);
-        })).bounds(bx + (btn3W + gap) * 2, y, innerW - hostW - gap * 3 - btn3W * 2, 18).build());
+        })).bounds(bx + (btn3W + gap) * 2, y, remainW - (btn3W + gap) * 2, 18).build());
 
         // 主任务控制（3 行 × 4 列）
         int col4 = (innerW - gap * 3) / 4;
-        y += 30;
+        y += 32;
         addRenderableWidget(Button.builder(Component.literal("选区启动"), b -> withFake(n -> sendCmd("fakeplayerprint start " + n)))
                 .bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("脚下启动"), b -> withFake(n -> {
@@ -178,6 +220,87 @@ public final class PrinterQuickScreen extends Screen {
         })).bounds(x, y, col2, 18).build());
         addRenderableWidget(Button.builder(Component.literal("查看补给点列表"), b -> withFake(n -> sendCmd("fakeplayerprint supply list " + n)))
                 .bounds(x + col2 + gap, y, innerW - col2 - gap, 18).build());
+    }
+
+    private void initSchematicsTab(int x, int y, int innerW, int gap) {
+        // 搜索框 + 刷新 + 查服务端列表
+        int refreshW = 46;
+        int srvW = 76;
+        int searchW = innerW - refreshW - srvW - gap * 2;
+
+        searchBox = new EditBox(this.font, x, y, searchW, 18, Component.literal("搜索投影"));
+        searchBox.setMaxLength(64);
+        searchBox.setValue(lastSearch);
+        searchBox.setHint(Component.literal("输入关键词筛选 .litematic"));
+        searchBox.setResponder(v -> {
+            if (!v.equals(lastSearch)) {
+                lastSearch = v;
+                schematicPage = 0;
+                rebuildWidgets();
+            }
+        });
+        addRenderableWidget(searchBox);
+
+        addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
+            refreshSchematics();
+            schematicPage = 0;
+            feedback = "已刷新本地投影目录：共 " + allSchematics.size() + " 个文件";
+            rebuildWidgets();
+        }).bounds(x + searchW + gap, y, refreshW, 18).build());
+
+        addRenderableWidget(Button.builder(Component.literal("服务端列表"), b -> sendCmd("fakeplayerprint status"))
+                .bounds(x + searchW + gap + refreshW + gap, y, srvW, 18).build());
+
+        // 投影文件分页列表（仿 Litematica 列表行：左侧点击选中，右侧直接加载）
+        List<String> filtered = filteredSchematics();
+        int totalPages = Math.max(1, (filtered.size() + SCHEMATICS_PER_PAGE - 1) / SCHEMATICS_PER_PAGE);
+        if (schematicPage >= totalPages) schematicPage = totalPages - 1;
+        if (schematicPage < 0) schematicPage = 0;
+
+        int listY = y + 22;
+        int loadW = 46;
+        int itemW = innerW - loadW - gap;
+        int start = schematicPage * SCHEMATICS_PER_PAGE;
+        int end = Math.min(filtered.size(), start + SCHEMATICS_PER_PAGE);
+        for (int i = start; i < end; i++) {
+            String file = filtered.get(i);
+            boolean selected = file.equals(lastSchematic);
+            int rowY = listY + (i - start) * 20;
+            String display = this.font.plainSubstrByWidth((selected ? "✔ " : "  ") + file, itemW - 8);
+            addRenderableWidget(Button.builder(Component.literal(display), b -> {
+                lastSchematic = file;
+                feedback = "已选中投影：" + file;
+                rebuildWidgets();
+            }).bounds(x, rowY, itemW, 18).build());
+
+            addRenderableWidget(Button.builder(Component.literal("加载"), b -> {
+                lastSchematic = file;
+                sendCmd("fakeplayerprint load " + file);
+                activeTab = Tab.TASK;
+                rebuildWidgets();
+            }).bounds(x + itemW + gap, rowY, loadW, 18).build());
+        }
+
+        // 分页栏
+        int pageY = listY + SCHEMATICS_PER_PAGE * 20 + 2;
+        int pageBtnW = 58;
+        Button prevBtn = Button.builder(Component.literal("上一页"), b -> {
+            if (schematicPage > 0) {
+                schematicPage--;
+                rebuildWidgets();
+            }
+        }).bounds(x, pageY, pageBtnW, 18).build();
+        prevBtn.active = schematicPage > 0;
+        addRenderableWidget(prevBtn);
+
+        Button nextBtn = Button.builder(Component.literal("下一页"), b -> {
+            if (schematicPage + 1 < totalPages) {
+                schematicPage++;
+                rebuildWidgets();
+            }
+        }).bounds(x + pageBtnW + gap, pageY, pageBtnW, 18).build();
+        nextBtn.active = schematicPage + 1 < totalPages;
+        addRenderableWidget(nextBtn);
     }
 
     private void initRegionTab(int x, int y, int innerW, int gap) {
@@ -279,11 +402,22 @@ public final class PrinterQuickScreen extends Screen {
         graphics.drawCenteredString(this.font, this.title, panelLeft + panelWidth / 2, panelTop + 6, 0xFFE6F4FF);
 
         if (activeTab == Tab.TASK) {
-            graphics.drawString(this.font, Component.literal("任务快捷操作"), panelLeft + 10, panelTop + 94, 0xFF8ECAE6);
+            String onlineTip = "任务快捷操作（在线可选假人：" + onlinePlayers.size() + "）";
+            graphics.drawString(this.font, Component.literal(onlineTip), panelLeft + 10, panelTop + 95, 0xFF8ECAE6);
+        } else if (activeTab == Tab.SCHEMATICS) {
+            List<String> filtered = filteredSchematics();
+            int totalPages = Math.max(1, (filtered.size() + SCHEMATICS_PER_PAGE - 1) / SCHEMATICS_PER_PAGE);
+            String pageText = "第 " + (schematicPage + 1) + "/" + totalPages + " 页（共 " + filtered.size() + " 个）";
+            graphics.drawString(this.font, Component.literal(pageText), panelLeft + 136, panelTop + 199, 0xFFB8C4D4);
+            if (filtered.isEmpty()) {
+                graphics.drawCenteredString(this.font,
+                        Component.literal("本地 schematics/ 目录暂无匹配 .litematic，可点右上「服务端列表」"),
+                        panelLeft + panelWidth / 2, panelTop + 122, 0xFF94A3B8);
+            }
         }
 
         if (!feedback.isEmpty()) {
-            String shown = this.font.plainSubstrByWidth(feedback, panelWidth - 104);
+            String shown = this.font.plainSubstrByWidth(feedback, panelWidth - 98);
             graphics.drawString(this.font, Component.literal(shown), panelLeft + 10, bottom - 19, 0xFF8BE9FD);
         }
     }
@@ -300,10 +434,102 @@ public final class PrinterQuickScreen extends Screen {
         }
     }
 
+    private void refreshOnlinePlayers() {
+        if (minecraft == null || minecraft.player == null || minecraft.player.connection == null) {
+            onlinePlayers = List.of();
+            return;
+        }
+        String selfName = minecraft.player.getGameProfile().name();
+        List<String> names = new ArrayList<>();
+        for (PlayerInfo info : minecraft.player.connection.getOnlinePlayers()) {
+            String name = info.getProfile().name();
+            if (name != null && !name.isBlank() && !name.equals(selfName)) {
+                names.add(name);
+            }
+        }
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        onlinePlayers = names;
+    }
+
+    private void refreshSchematics() {
+        if (minecraft == null || minecraft.gameDirectory == null) {
+            allSchematics = List.of();
+            return;
+        }
+        Path dir = minecraft.gameDirectory.toPath()
+                .resolve("config").resolve("carpet_litematica_ai").resolve("schematics");
+        if (!Files.isDirectory(dir)) {
+            allSchematics = List.of();
+            return;
+        }
+        try (Stream<Path> stream = Files.walk(dir, 3)) {
+            allSchematics = stream.filter(Files::isRegularFile)
+                    .map(p -> dir.relativize(p).toString().replace('\\', '/'))
+                    .filter(name -> name.toLowerCase(Locale.ROOT).endsWith(".litematic"))
+                    .sorted(String.CASE_INSENSITIVE_ORDER)
+                    .toList();
+        } catch (IOException e) {
+            allSchematics = List.of();
+        }
+    }
+
+    private List<String> filteredSchematics() {
+        String q = lastSearch == null ? "" : lastSearch.trim().toLowerCase(Locale.ROOT);
+        if (q.isEmpty()) return allSchematics;
+        List<String> out = new ArrayList<>();
+        for (String name : allSchematics) {
+            if (name.toLowerCase(Locale.ROOT).contains(q)) out.add(name);
+        }
+        return out;
+    }
+
+    private void cycleFakeplayer(int delta) {
+        refreshOnlinePlayers();
+        if (onlinePlayers.isEmpty()) {
+            feedback = "当前无其他在线玩家/假人，可先输入名字后点「生成假人」";
+            return;
+        }
+        int idx = onlinePlayers.indexOf(lastFakeplayer);
+        int next = idx < 0 ? 0 : Math.floorMod(idx + delta, onlinePlayers.size());
+        lastFakeplayer = onlinePlayers.get(next);
+        if (fakeplayerBox != null) fakeplayerBox.setValue(lastFakeplayer);
+        feedback = "已切换假人：" + lastFakeplayer + "（" + (next + 1) + "/" + onlinePlayers.size() + "）";
+    }
+
+    private void cycleHost() {
+        refreshOnlinePlayers();
+        List<String> hosts = new ArrayList<>();
+        for (String name : onlinePlayers) {
+            if (!name.equals(lastFakeplayer)) hosts.add(name);
+        }
+        if (hosts.isEmpty()) {
+            feedback = "没有其他可选协作主控假人";
+            return;
+        }
+        int idx = hosts.indexOf(lastHost);
+        int next = (idx + 1) % hosts.size();
+        lastHost = hosts.get(next);
+        if (hostBox != null) hostBox.setValue(lastHost);
+        feedback = "已选择协作主机：" + lastHost;
+    }
+
+    private void cycleSchematic(int delta) {
+        refreshSchematics();
+        if (allSchematics.isEmpty()) {
+            feedback = "本地 schematics/ 目录为空，可手动输入或切到「投影选择」查服务端列表";
+            return;
+        }
+        int idx = allSchematics.indexOf(lastSchematic);
+        int next = idx < 0 ? 0 : Math.floorMod(idx + delta, allSchematics.size());
+        lastSchematic = allSchematics.get(next);
+        if (schematicBox != null) schematicBox.setValue(lastSchematic);
+        feedback = "已切换投影：" + lastSchematic + "（" + (next + 1) + "/" + allSchematics.size() + "）";
+    }
+
     private void withFake(Consumer<String> action) {
         String name = (fakeplayerBox != null ? fakeplayerBox.getValue() : lastFakeplayer).trim();
         if (name.isEmpty()) {
-            feedback = "请先填写假人名";
+            feedback = "请先选择或填写假人名";
             return;
         }
         action.accept(name);
