@@ -81,7 +81,7 @@ jobs:
           path: build/release-jars/*.jar
           if-no-files-found: error
 
-      - name: Resolve target release tag
+      - name: Resolve target release tag and notes
         id: resolve_tag
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
@@ -92,12 +92,52 @@ jobs:
             TAG="$(printf '%s' "$INPUT_TAG" | xargs)"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: '${TAG:-<none>}'"
 
-      - name: Upload JARs to GitHub Release
-        if: steps.resolve_tag.outputs.tag != ''
+          PRERELEASE="false"
+          MAKE_LATEST="true"
+          if [[ "$TAG" == *beta* || "$TAG" == *alpha* || "$TAG" == *rc* ]]; then
+            PRERELEASE="true"
+            MAKE_LATEST="false"
+          fi
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "make_latest=$MAKE_LATEST" >> "$GITHUB_OUTPUT"
+
+          VERSION="${TAG#v}"
+          NOTES_FILE="build/release-notes.md"
+          mkdir -p build
+          if [ -n "$VERSION" ] && [ -f CHANGELOG.md ]; then
+            awk -v ver="$VERSION" '
+              $0 == "## " ver { found=1; print; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > "$NOTES_FILE"
+          fi
+          if [ -s "$NOTES_FILE" ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$NOTES_FILE"
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Resolved release tag: '${TAG:-<none>}', prerelease=$PRERELEASE, make_latest=$MAKE_LATEST"
+
+      - name: Upload JARs to GitHub Release (from CHANGELOG)
+        if: steps.resolve_tag.outputs.tag != '' && steps.resolve_tag.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.resolve_tag.outputs.tag }}
+          name: ${{ steps.resolve_tag.outputs.tag }}
+          body_path: build/release-notes.md
+          prerelease: ${{ steps.resolve_tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.resolve_tag.outputs.make_latest }}
+          files: build/release-jars/*.jar
+
+      - name: Upload JARs to GitHub Release (fallback)
+        if: steps.resolve_tag.outputs.tag != '' && steps.resolve_tag.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.resolve_tag.outputs.tag }}
+          name: ${{ steps.resolve_tag.outputs.tag }}
+          prerelease: ${{ steps.resolve_tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.resolve_tag.outputs.make_latest }}
           files: build/release-jars/*.jar
           generate_release_notes: true
