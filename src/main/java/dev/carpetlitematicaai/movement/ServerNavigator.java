@@ -179,7 +179,9 @@ public final class ServerNavigator {
         if (scaffoldExitRequired && scaffoldExitFromAscent) {
             return tickScaffoldAscentExit(level, goal, mode);
         }
-        if (!player.onGround()) {
+        boolean inWater = player.isInWater();
+        if (!player.onGround() && !inWater) {
+            stopContinuousJump();
             if (parkourAirborne) {
                 // 跑酷起跳后保持前进与冲刺输入，否则在缺口上方会丢失水平速度。
                 actionPack.setForward(1.0f);
@@ -345,6 +347,19 @@ public final class ServerNavigator {
                 || ServerPathfinder.isNearDeepDrop(level, next);
         boolean onScaffold = ServerPathfinder.isScaffoldingStand(level, feet)
                 || ServerPathfinder.isScaffoldingStand(level, next);
+        if (inWater) {
+            // 身处下层水池或上层落水格时主动上浮并朝出口格游动，避免漂浮停滞或被水流冲卡
+            boolean swimUp = next.getY() > feetY || player.isUnderWater()
+                    || (!player.onGround() && next.getY() >= feetY);
+            setContinuousJump(swimUp);
+            actionPack.lookAt(new Vec3(next.getX() + 0.5, next.getY() + 1.0, next.getZ() + 0.5));
+            actionPack.setForward(1.0f);
+            actionPack.setStrafing(0.0f);
+            actionPack.setSprinting(false);
+            actionPack.setSneaking(false);
+            return Status.MOVING;
+        }
+        stopContinuousJump();
         // 临近虚空/深坑边缘且同层行走（非脚手架、非起跳）时开启原版潜行防坠落，物理杜绝滑落虚空
         boolean edgeSneak = nearDeepDrop && !onScaffold && !needsJump && !needsParkourJump
                 && next.getY() == feetY;

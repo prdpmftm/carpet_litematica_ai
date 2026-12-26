@@ -338,7 +338,7 @@ public final class PrinterJob {
         String message = info.message();
         if (message == null) return false;
         if (message.contains("fakeplayerPrinterAllowFluid")) return true;
-        if (message.contains("流体依赖上层")) return true;
+        if (message.contains("流体依赖上层") || message.contains("流体依赖跨层")) return true;
         if (message.contains("铁轨形状受跨层") || message.contains("铁轨形状暂被邻居改写")) return true;
         if (message.contains("侦测器等待面前的方块就位")) {
             BlockPos front = redstone.frontDependency(rel);
@@ -974,7 +974,7 @@ public final class PrinterJob {
 
             boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
             boolean replaceableThinSnow = !target.fluid()
-                    && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnowLayer(actual);
+                    && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(actual);
             boolean replaceableLiquid = !target.fluid()
                     && FluidTargets.isLiquidBlock(actual)
                     && target.state() != null
@@ -1711,7 +1711,7 @@ public final class PrinterJob {
 
         boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
         boolean replaceableThinSnow = !target.fluid()
-                && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnowLayer(actual);
+                && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(actual);
         boolean replaceableLiquid = !target.fluid()
                 && FluidTargets.isLiquidBlock(actual)
                 && target.state() != null
@@ -2523,26 +2523,33 @@ public final class PrinterJob {
                         + " 只依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填";
                 setWait(rel, WaitKind.SOFT,
                         "流体依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填");
+            } else if (!lastLayer) {
+                fluidLayerNote = "本层水源 " + world.toShortString() + " 依赖跨层结构，允许后续回填：" + result.summary();
+                setWait(rel, WaitKind.SOFT, "流体依赖跨层，允许后续回填：" + result.summary());
             } else if (fluidLayerNote.isEmpty()) {
                 fluidLayerNote = "本层水源 " + world.toShortString() + " 仍未满足安全条件：" + result.summary();
             }
         }
 
-        // 已经干放的含水方块先做流体扩散复核：若依赖本层/下层围堵或已就绪则阻塞本层，若仅依赖上层围堵则放行推进后续回填。
+        // 已经干放的含水方块先做流体扩散复核：本层可水化或依赖本层围堵则阻塞本层，下层/跨层未就绪项不卡死当前层推进。
         for (BlockTarget target : schematic.targets().values()) {
             if (target.state() == null || target.skipPlacement()) continue;
             if (target.relativePos().getY() > currentLayer) continue;
             BlockPos rel = target.relativePos();
             if (!scopedTargets.contains(rel)) continue;
             if (hardBlocked.containsKey(rel) || blockingIssues.containsKey(rel)) continue;
+            WaitInfo wait = waitReasons.get(rel);
+            if (wait != null && (wait.kind() == WaitKind.HARD || wait.kind() == WaitKind.DEFERRED_REACH)) continue;
             if (!FluidTargets.isWaterloggedTarget(target.state())) continue;
             BlockPos world = schematic.toWorld(anchor, target);
             if (!level.isLoaded(world)) continue;
+            boolean lowerLayer = target.relativePos().getY() < currentLayer;
             if (WaterloggedPlacement.phase(target, level.getBlockState(world))
                     == WaterloggedPlacement.Phase.WATERLOG) {
                 FluidSimulator.Result wlResult = fluidCache.get(level, target.state(), world, schematic, anchor,
                         relPos -> scopedTargets.contains(relPos));
                 if (wlResult.deferred()) {
+                    if (lowerLayer) continue;
                     fluidLayerNote = "本层含水方块 " + world.toShortString() + " " + wlResult.summary();
                     setWait(rel, WaitKind.SOFT, wlResult.summary());
                     return true;
@@ -2552,6 +2559,7 @@ public final class PrinterJob {
                     setWait(rel, WaitKind.SOFT, "本层含水方块已就绪，等待水化");
                     return true;
                 }
+                if (lowerLayer) continue;
                 BlockPos blockerThisOrLower = null;
                 BlockPos blockerUpper = null;
                 for (BlockPos blocker : wlResult.blockerPositions()) {
@@ -2570,6 +2578,9 @@ public final class PrinterJob {
                 if (blockerUpper != null) {
                     setWait(rel, WaitKind.SOFT,
                             "流体依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填");
+                } else if (!lastLayer) {
+                    fluidLayerNote = "本层含水方块 " + world.toShortString() + " 依赖跨层结构，允许后续回填：" + wlResult.summary();
+                    setWait(rel, WaitKind.SOFT, "流体依赖跨层，允许后续回填：" + wlResult.summary());
                 } else {
                     fluidLayerNote = "本层含水方块 " + world.toShortString() + " 仍未满足安全条件：" + wlResult.summary();
                     setWait(rel, WaitKind.SOFT, "含水方块流体延后：" + wlResult.summary());
