@@ -230,6 +230,14 @@ public final class PrinterQuickScreen extends Screen {
         })).bounds(x, y, col2, 18).build());
         addRenderableWidget(Button.builder(Component.literal("查看补给点列表"), b -> withFake(n -> sendCmd("fakeplayerprint supply list " + n)))
                 .bounds(x + col2 + gap, y, innerW - col2 - gap, 18).build());
+
+        y += 22;
+        addRenderableWidget(Button.builder(Component.literal("选区挖掘清场"), b -> withFake(n -> sendCmd("fakeplayerprint clear " + n)))
+                .bounds(x, y, col2, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("脚下清场 (投影空气)"), b -> withFake(n -> {
+            BlockPos p = playerPos();
+            if (p != null) sendCmd("fakeplayerprint clear " + n + " " + p.getX() + " " + p.getY() + " " + p.getZ());
+        })).bounds(x + col2 + gap, y, innerW - col2 - gap, 18).build());
     }
 
     private void initSchematicsTab(int x, int y, int innerW, int gap) {
@@ -358,7 +366,7 @@ public final class PrinterQuickScreen extends Screen {
                 .bounds(x + (col3 + gap) * 2, y, innerW - (col3 + gap) * 2, 18).build());
 
         int col4 = (innerW - gap * 3) / 4;
-        y += 24;
+        y += 22;
         addRenderableWidget(Button.builder(Component.literal("放水: 开"), b -> sendCmd("carpet fakeplayerPrinterAllowFluid true"))
                 .bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("放水: 关"), b -> sendCmd("carpet fakeplayerPrinterAllowFluid false"))
@@ -368,7 +376,7 @@ public final class PrinterQuickScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("脚手架: 关"), b -> sendCmd("carpet fakeplayerPrinterAllowScaffold false"))
                 .bounds(x + (col4 + gap) * 3, y, innerW - (col4 + gap) * 3, 18).build());
 
-        y += 22;
+        y += 21;
         addRenderableWidget(Button.builder(Component.literal("逐层校验: 开"), b -> sendCmd("carpet fakeplayerPrinterVerifyEachLayer true"))
                 .bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("逐层校验: 关"), b -> sendCmd("carpet fakeplayerPrinterVerifyEachLayer false"))
@@ -378,7 +386,7 @@ public final class PrinterQuickScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("红石防护: 关"), b -> sendCmd("carpet fakeplayerPrinterRedstoneSafety false"))
                 .bounds(x + (col4 + gap) * 3, y, innerW - (col4 + gap) * 3, 18).build());
 
-        y += 22;
+        y += 21;
         addRenderableWidget(Button.builder(Component.literal("HUD: 开"), b -> sendCmd("carpet fakeplayerPrinterShowHud true"))
                 .bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("HUD: 关"), b -> sendCmd("carpet fakeplayerPrinterShowHud false"))
@@ -388,7 +396,27 @@ public final class PrinterQuickScreen extends Screen {
         addRenderableWidget(Button.builder(Component.literal("总开关: 关"), b -> sendCmd("carpet fakeplayerPrinterEnabled false"))
                 .bounds(x + (col4 + gap) * 3, y, innerW - (col4 + gap) * 3, 18).build());
 
-        y += 24;
+        y += 21;
+        addRenderableWidget(Button.builder(Component.literal("预清空气: 开"), b -> sendCmd("carpet fakeplayerPrinterPreClearAir true"))
+                .bounds(x, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("预清空气: 关"), b -> sendCmd("carpet fakeplayerPrinterPreClearAir false"))
+                .bounds(x + col4 + gap, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("脱困挖掘: 开"), b -> sendCmd("carpet fakeplayerPrinterAutoDigEscape true"))
+                .bounds(x + (col4 + gap) * 2, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("脱困挖掘: 关"), b -> sendCmd("carpet fakeplayerPrinterAutoDigEscape false"))
+                .bounds(x + (col4 + gap) * 3, y, innerW - (col4 + gap) * 3, 18).build());
+
+        y += 21;
+        addRenderableWidget(Button.builder(Component.literal("拟真挖掘: 开"), b -> sendCmd("carpet fakeplayerPrinterRealisticMining true"))
+                .bounds(x, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("拟真挖掘: 关"), b -> sendCmd("carpet fakeplayerPrinterRealisticMining false"))
+                .bounds(x + col4 + gap, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("破坏权限: 开"), b -> sendCmd("carpet fakeplayerPrinterAllowBreak true"))
+                .bounds(x + (col4 + gap) * 2, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("破坏权限: 关"), b -> sendCmd("carpet fakeplayerPrinterAllowBreak false"))
+                .bounds(x + (col4 + gap) * 3, y, innerW - (col4 + gap) * 3, 18).build());
+
+        y += 21;
         addRenderableWidget(Button.builder(Component.literal("延迟: 0t"), b -> sendCmd("carpet fakeplayerPrinterPlaceDelayTicks 0"))
                 .bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("延迟: 1t"), b -> sendCmd("carpet fakeplayerPrinterPlaceDelayTicks 1"))

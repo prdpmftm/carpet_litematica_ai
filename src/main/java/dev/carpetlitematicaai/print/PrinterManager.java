@@ -306,6 +306,78 @@ public final class PrinterManager {
         return job;
     }
 
+    /** 启动仅清理模式的挖掘任务：自上而下挖空投影范围内需要腾空的空气区（支持多假人 join 协作）。 */
+    public static PrinterJob startClearJob(String playerName, BlockPos anchor, RegionClip clip) throws IOException {
+        if (server == null) throw new IOException("服务器尚未启动");
+        if (loadedSchematic == null) throw new IOException("未加载投影；可先 load 投影，或用 pos1/pos2 框选区域后直接 clear");
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (player == null) {
+            throw new IOException("找不到玩家 " + playerName + "；请先用 Carpet 的 /player " + playerName + " spawn 生成假人");
+        }
+        if (!(player instanceof EntityPlayerMPFake fake)) {
+            throw new IOException(playerName + " 不是 Carpet 假人（EntityPlayerMPFake）");
+        }
+        PrinterJob existing = JOBS.get(playerName);
+        if (existing != null) {
+            if (existing.state() == PrinterJob.State.RUNNING || existing.state() == PrinterJob.State.PAUSED) {
+                throw new IOException("假人 " + playerName + " 已有进行中的任务，请先 pause/stop");
+            }
+            JOBS.remove(playerName);
+        }
+        ServerLevel level = (ServerLevel) fake.level();
+        if (anchor.getY() < level.getMinY() || anchor.getY() + loadedSchematic.sizeY() - 1 > level.getMaxY()) {
+            throw new IOException("清理范围超出世界高度 [" + level.getMinY() + ", " + level.getMaxY() + "]");
+        }
+        PrinterJob job = new PrinterJob(playerName, loadedSchematic, loadedAnalysis, level, anchor, clip, null, true);
+        try {
+            ((ServerPlayerInterface) fake).getActionPack().stopAll();
+        } catch (Throwable ignored) {
+        }
+        JOBS.put(playerName, job);
+        TaskPersistence.remove(playerName);
+        return job;
+    }
+
+    /** 启动纯选区（pos1~pos2）挖掘清场任务，无需加载投影，支持多假人 join 分区协作挖掘。 */
+    public static PrinterJob startRegionClearJob(String playerName, BlockPos min, BlockPos max) throws IOException {
+        if (server == null) throw new IOException("服务器尚未启动");
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (player == null) {
+            throw new IOException("找不到玩家 " + playerName + "；请先用 Carpet 的 /player " + playerName + " spawn 生成假人");
+        }
+        if (!(player instanceof EntityPlayerMPFake fake)) {
+            throw new IOException(playerName + " 不是 Carpet 假人（EntityPlayerMPFake）");
+        }
+        PrinterJob existing = JOBS.get(playerName);
+        if (existing != null) {
+            if (existing.state() == PrinterJob.State.RUNNING || existing.state() == PrinterJob.State.PAUSED) {
+                throw new IOException("假人 " + playerName + " 已有进行中的任务，请先 pause/stop");
+            }
+            JOBS.remove(playerName);
+        }
+        ServerLevel level = (ServerLevel) fake.level();
+        int sizeX = max.getX() - min.getX() + 1;
+        int sizeY = max.getY() - min.getY() + 1;
+        int sizeZ = max.getZ() - min.getZ() + 1;
+        if (min.getY() < level.getMinY() || max.getY() > level.getMaxY()) {
+            throw new IOException("挖掘选区超出世界高度 [" + level.getMinY() + ", " + level.getMaxY() + "]");
+        }
+        if ((long) sizeX * sizeY * sizeZ > 4_000_000L) {
+            throw new IOException("单次挖掘选区过大（超过 4,000,000 格），请分块框选");
+        }
+        LitematicSchematic emptyArea = new LitematicSchematic(
+                "选区挖掘清场", "", "", "", sizeX, sizeY, sizeZ, Map.of(), List.of(), 1, 0, 0);
+        RedstoneAnalysis emptyAnalysis = RedstoneAnalyzer.analyze(emptyArea);
+        PrinterJob job = new PrinterJob(playerName, emptyArea, emptyAnalysis, level, min, null, null, true);
+        try {
+            ((ServerPlayerInterface) fake).getActionPack().stopAll();
+        } catch (Throwable ignored) {
+        }
+        JOBS.put(playerName, job);
+        TaskPersistence.remove(playerName);
+        return job;
+    }
+
     /** 让一个新假人加入已有任务，共享目标/脚手架租约、流体缓存与层屏障。 */
     public static PrinterJob joinJob(String memberName, String hostName) throws IOException {
         if (server == null) throw new IOException("服务器尚未启动");

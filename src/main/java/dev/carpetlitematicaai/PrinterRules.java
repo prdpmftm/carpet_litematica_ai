@@ -88,4 +88,21 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
             options = {"0", "1", "2", "4", "8", "10", "20"})
     public static int fakeplayerPrinterPlaceDelayTicks = 2;
+
+    /** 打印前自动由上至下清理投影范围内需要腾空的原有方块（空气区预清理）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterPreClearAir = true;
+
+    /** 假人寻路受阻或被非投影方块困住时，自动挖掘障碍/脱困。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterAutoDigEscape = true;
+
+    /** 生存拟真挖掘：自动切换最合适工具、按原版挖掘进度破坏并消耗耐久，满包或低耐久时暂停提示。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterRealisticMining = true;
+
+    /** 工具耐久保护阈值：剩余耐久 ≤ 该值时停止使用该工具并暂停提示（0 表示不保护）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
+            options = {"0", "3", "5", "10", "20"})
+    public static int fakeplayerPrinterToolMinDurability = 5;
 }

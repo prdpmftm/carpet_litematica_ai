@@ -98,6 +98,7 @@ public final class TaskPersistence {
     }
 
     public static void remember(PrinterJob job) {
+        if (job == null || job.clearOnly()) return;
         PENDING.put(job.playerName(), snapshot(job));
         save();
     }
@@ -106,6 +107,7 @@ public final class TaskPersistence {
     public static void saveJobs(Collection<PrinterJob> jobs) {
         boolean changed = false;
         for (PrinterJob job : jobs) {
+            if (job.clearOnly()) continue;
             if (job.state() == PrinterJob.State.RUNNING || job.state() == PrinterJob.State.PAUSED) {
                 PENDING.put(job.playerName(), snapshot(job));
                 changed = true;

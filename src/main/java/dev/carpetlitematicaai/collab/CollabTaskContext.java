@@ -39,6 +39,11 @@ public final class CollabTaskContext {
     private final TaskReservationManager targetReservations = new TaskReservationManager();
     private final ScaffoldReservationManager scaffoldReservations = new ScaffoldReservationManager();
     private int sharedLayer;
+    private final boolean clearOnly;
+    private boolean preClearing;
+    private int sharedClearLayer;
+    private final int clearMinY;
+    private final int clearMaxY;
     private final Map<Integer, Map<BlockPos, String>> preferredByLayer = new HashMap<>();
     private String preferredSignature = "";
     private int lastBarrierHard;
@@ -51,6 +56,11 @@ public final class CollabTaskContext {
         this.lastScopedLayer = host.lastScopedLayer();
         this.fluidCache = host.fluidCache();
         this.sharedLayer = host.currentLayer();
+        this.clearOnly = host.clearOnly();
+        this.preClearing = host.preClearing();
+        this.clearMinY = host.clearMinY();
+        this.clearMaxY = host.clearMaxY();
+        this.sharedClearLayer = host.clearLayer();
     }
 
     public ServerLevel level() { return level; }
@@ -59,6 +69,11 @@ public final class CollabTaskContext {
     public Set<BlockPos> scopedTargets() { return scopedTargets; }
     public FluidFlowCache fluidCache() { return fluidCache; }
     public int sharedLayer() { return sharedLayer; }
+    public boolean clearOnly() { return clearOnly; }
+    public boolean preClearing() { return preClearing; }
+    public int sharedClearLayer() { return sharedClearLayer; }
+    public int clearMinY() { return clearMinY; }
+    public int clearMaxY() { return clearMaxY; }
     public int lastScopedLayer() { return lastScopedLayer; }
     public int lastBarrierHard() { return lastBarrierHard; }
     public Map<String, PrinterJob> members() { return Map.copyOf(members); }
@@ -125,8 +140,10 @@ public final class CollabTaskContext {
 
     public boolean refreshActiveTarget(PrinterJob job) {
         BlockPos active = job.activeTarget();
-        if (active == null) return true;
-        return refreshTarget(job, active);
+        if (active != null) return refreshTarget(job, active);
+        BlockPos clear = job.activeClearTarget();
+        if (clear != null) return refreshTarget(job, clear);
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -267,6 +284,50 @@ public final class CollabTaskContext {
         if (hard > 0) return false;
         if (layer < lastScopedLayer) sharedLayer = Math.max(sharedLayer, layer + 1);
         return true;
+    }
+
+    /** 协作预清理自上而下层屏障：确认无队友仍在当前清理层施工后统一下移一层或结束清场。 */
+    public boolean tryAdvanceClearLayer(PrinterJob requester, int layer) {
+        if (!preClearing || layer > sharedClearLayer) return true;
+        if (layer < sharedClearLayer) return false;
+        for (PrinterJob member : members.values()) {
+            if (member == requester || !member.isCollabAvailable()) continue;
+            BlockPos activeClear = member.activeClearTarget();
+            if (activeClear != null && activeClear.getY() >= layer) {
+                return false;
+            }
+        }
+        if (layer > clearMinY) {
+            sharedClearLayer = layer - 1;
+        } else {
+            preClearing = false;
+        }
+        return true;
+    }
+
+    /** O(1) 连续空间分区：把预清理/区域挖掘的水平范围均匀切分给各活跃假人，避免扎堆与折返。 */
+    public String preferredClearOwner(BlockPos rel, int minX, int maxX, int minZ, int maxZ) {
+        if (PrinterSettings.collabMode() == CollabMode.NEAREST_SPREAD) return null;
+        List<PrinterJob> active = assignableMembers();
+        int memberCount = active.size();
+        if (memberCount == 0) return null;
+        if (memberCount == 1) return active.get(0).playerName();
+        int spanX = Math.max(1, maxX - minX + 1);
+        int spanZ = Math.max(1, maxZ - minZ + 1);
+        int rx = Math.max(0, Math.min(spanX - 1, rel.getX() - minX));
+        int rz = Math.max(0, Math.min(spanZ - 1, rel.getZ() - minZ));
+        if (memberCount >= 4 && spanX >= 8 && spanZ >= 8) {
+            int cols = Math.max(2, (int) Math.floor(Math.sqrt(memberCount)));
+            int rows = (memberCount + cols - 1) / cols;
+            int cx = Math.min(cols - 1, (int) ((long) rx * cols / spanX));
+            int cz = Math.min(rows - 1, (int) ((long) rz * rows / spanZ));
+            int idx = Math.min(memberCount - 1, cz * cols + cx);
+            return active.get(idx).playerName();
+        }
+        int idx = spanX >= spanZ
+                ? Math.min(memberCount - 1, (int) ((long) rx * memberCount / spanX))
+                : Math.min(memberCount - 1, (int) ((long) rz * memberCount / spanZ));
+        return active.get(idx).playerName();
     }
 
     // ------------------------------------------------------------------

@@ -99,6 +99,15 @@ public final class FakeplayerPrintCommand {
                                         .then(Commands.argument("z", IntegerArgumentType.integer())
                                                 .executes(FakeplayerPrintCommand::start))))));
 
+        root.then(Commands.literal("clear")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .executes(FakeplayerPrintCommand::clearFromRegion)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .executes(FakeplayerPrintCommand::clearAtCoords))))));
+
         root.then(Commands.literal("join")
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
                         .suggests(FAKE_PLAYERS)
@@ -359,6 +368,82 @@ public final class FakeplayerPrintCommand {
             return 1;
         } catch (Exception e) {
             error(ctx, "启动失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int clearAtCoords(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        BlockPos anchor = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        try {
+            LitematicSchematic s = PrinterManager.loadedSchematic();
+            if (s == null) {
+                throw new IllegalArgumentException("指定坐标清场需要先 load 投影；如要清理纯选区请直接执行 /fakeplayerprint clear " + name);
+            }
+            RegionSelection sel = RegionManager.selection();
+            RegionClip clip = null;
+            if (sel.complete() && sel.mode() == RegionSelection.Mode.SUBSET) {
+                ServerLevel fakeLevel = requireFakeLevel(ctx, name);
+                if (!sel.matchesDimension(fakeLevel)) {
+                    throw new IllegalArgumentException("选区与假人不在同一维度；请在假人所在维度重新框选");
+                }
+                clip = sel.clipFor(s, anchor);
+                if (clip == null) {
+                    throw new IllegalArgumentException("选区与按该锚点放置的投影没有交集");
+                }
+            }
+            PrinterJob job = PrinterManager.startClearJob(name, anchor, clip);
+            reply(ctx, "已启动假人 " + name + " 投影空气区挖掘清场（原点 " + job.anchor().toShortString()
+                    + "，自上而下 Y=" + (job.anchor().getY() + job.clearMaxY())
+                    + " → " + (job.anchor().getY() + job.clearMinY())
+                    + "）；其他假人可用 /fakeplayerprint join <假人> " + name + " 协作分区挖掘");
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "启动清场失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int clearFromRegion(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        try {
+            RegionSelection sel = RegionManager.selection();
+            LitematicSchematic s = PrinterManager.loadedSchematic();
+            if (!sel.complete()) {
+                throw new IllegalArgumentException("没有完整选区；请先用 /fakeplayerprint pos1 与 pos2 框选，或使用 clear <假人> <x> <y> <z>");
+            }
+            ServerLevel fakeLevel = requireFakeLevel(ctx, name);
+            if (!sel.matchesDimension(fakeLevel)) {
+                throw new IllegalArgumentException("选区与假人不在同一维度；请在假人所在维度重新框选");
+            }
+            PrinterJob job;
+            if (s != null && sel.mode() == RegionSelection.Mode.SUBSET && sel.origin() != null) {
+                RegionClip clip = sel.clipFor(s, sel.origin());
+                if (clip == null) {
+                    throw new IllegalArgumentException("选区与投影范围没有交集");
+                }
+                job = PrinterManager.startClearJob(name, sel.origin(), clip);
+                reply(ctx, "已启动假人 " + name + " 投影子区域空气清场（原点 " + sel.origin().toShortString()
+                        + "，自上而下 Y=" + (job.anchor().getY() + job.clearMaxY())
+                        + " → " + (job.anchor().getY() + job.clearMinY()) + "）");
+            } else if (s != null && sel.mode() == RegionSelection.Mode.ALIGN) {
+                job = PrinterManager.startClearJob(name, sel.min(), null);
+                reply(ctx, "已启动假人 " + name + " 投影空气区挖掘清场（原点 " + sel.min().toShortString()
+                        + "，自上而下 Y=" + (job.anchor().getY() + job.clearMaxY())
+                        + " → " + (job.anchor().getY() + job.clearMinY()) + "）");
+            } else {
+                job = PrinterManager.startRegionClearJob(name, sel.min(), sel.max());
+                reply(ctx, "已启动假人 " + name + " 选区全量挖掘清场（" + sel.min().toShortString()
+                        + " → " + sel.max().toShortString() + "，尺寸 "
+                        + sel.sizeX() + "×" + sel.sizeY() + "×" + sel.sizeZ() + "）");
+            }
+            reply(ctx, "其他假人可用 /fakeplayerprint join <假人> " + name + " 加入分区协作挖掘");
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "启动清场失败：" + e.getMessage());
             return 0;
         }
     }
