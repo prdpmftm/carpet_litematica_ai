@@ -1,0 +1,92 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '可选：已有 Release 的 tag 名称（例如 v0.0.13-beta）；留空则仅上传 Artifact'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build mod with Gradle
+        run: |
+          chmod +x gradlew
+          ./gradlew build
+
+      - name: Collect formal mod JARs
+        run: |
+          set -euo pipefail
+          mkdir -p build/release-jars
+          shopt -s nullglob
+          found=0
+          for jar in build/libs/*.jar; do
+            base="$(basename "$jar")"
+            case "$base" in
+              *-sources.jar|*-dev.jar|*-javadoc.jar)
+                echo "Skipping non-release JAR: $base"
+                ;;
+              *)
+                echo "Collecting release JAR: $base"
+                cp "$jar" "build/release-jars/$base"
+                found=1
+                ;;
+            esac
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "Error: No formal mod JAR found in build/libs/" >&2
+            ls -la build/libs/ || true
+            exit 1
+          fi
+          ls -la build/release-jars/
+
+      - name: Upload Artifact (mod-jars)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-jars
+          path: build/release-jars/*.jar
+          if-no-files-found: error
+
+      - name: Resolve target release tag
+        id: resolve_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="$(printf '%s' "$INPUT_TAG" | xargs)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: '${TAG:-<none>}'"
+
+      - name: Upload JARs to GitHub Release
+        if: steps.resolve_tag.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.resolve_tag.outputs.tag }}
+          files: build/release-jars/*.jar
+          generate_release_notes: true
