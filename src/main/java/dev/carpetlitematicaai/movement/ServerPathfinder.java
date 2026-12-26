@@ -36,11 +36,17 @@ public final class ServerPathfinder {
     /** 先尝试的低预算近路搜索；找不到时再允许一次高预算搜索。 */
     private static final int NEAR_SEARCH_NODES = 1200;
     /** 每个游戏 tick 所有假人共享的主线程寻路预算。 */
-    private static final int TICK_NODE_BUDGET = 12000;
-    private static final int TICK_SEARCH_BUDGET = 8;
+    private static final int TICK_NODE_BUDGET = 24000;
+    private static final int TICK_SEARCH_BUDGET = 16;
+    /** 单个假人每 tick 最多消耗的寻路预算，防止 1 个卡死假人耗尽全局预算拖垮所有队友。 */
+    private static final int PER_BOT_NODE_BUDGET = 4000;
+    private static final int PER_BOT_SEARCH_BUDGET = 2;
     private static long budgetTick = Long.MIN_VALUE;
     private static int tickNodesRemaining;
     private static int tickSearchesRemaining;
+    private static int botNodesRemaining = PER_BOT_NODE_BUDGET;
+    private static int botSearchesRemaining = PER_BOT_SEARCH_BUDGET;
+    private static boolean perBotBudgetActive;
     private static boolean lastSearchBudgetLimited;
     /** 站在临时脚手架上的额外寻路代价：约为普通行走的 8 倍，优先使用已建楼梯/地板。 */
     private static final int SCAFFOLD_SUPPORT_COST = 80;
@@ -55,12 +61,24 @@ public final class ServerPathfinder {
 
     private ServerPathfinder() {}
 
+    /** 在每个假人任务 tick 开始前调用，为该假人重置本 tick 的独立寻路配额。 */
+    public static void beginBotTick() {
+        botNodesRemaining = PER_BOT_NODE_BUDGET;
+        botSearchesRemaining = PER_BOT_SEARCH_BUDGET;
+        perBotBudgetActive = true;
+    }
+
+    /** 结束当前假人的独立寻路配额作用域。 */
+    public static void endBotTick() {
+        perBotBudgetActive = false;
+    }
+
     /** 由任务在每次寻路前设置；服务端主线程同一时刻只处理一个任务 tick。 */
     public static void setSoftObstacles(Set<BlockPos> positions) {
         softObstacles = positions == null || positions.isEmpty() ? Set.of() : Set.copyOf(positions);
     }
 
-    /** 最近一次公开寻路是否因为本 tick 的全局节点/搜索预算耗尽而提前中止。 */
+    /** 最近一次公开寻路是否因为本 tick 的全局/单假人节点或搜索预算耗尽而提前中止。 */
     public static boolean lastSearchBudgetLimited() {
         return lastSearchBudgetLimited;
     }
@@ -80,7 +98,12 @@ public final class ServerPathfinder {
             lastSearchBudgetLimited = true;
             return false;
         }
+        if (perBotBudgetActive && (botSearchesRemaining <= 0 || botNodesRemaining <= 0)) {
+            lastSearchBudgetLimited = true;
+            return false;
+        }
         tickSearchesRemaining--;
+        if (perBotBudgetActive) botSearchesRemaining--;
         return true;
     }
 
@@ -96,7 +119,10 @@ public final class ServerPathfinder {
         }
         Predicate<BlockPos> goal = pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH);
         List<BlockPos> preferred = search(level, startFeet,
-                goal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20, NEAR_SEARCH_NODES);
+                goal.and(pos -> !isScaffoldingStand(level, pos)
+                        && narrowVerticalSides(level, pos) < 3
+                        && !isNearDeepDrop(level, pos)),
+                target, 24, 20, NEAR_SEARCH_NODES);
         if (!preferred.isEmpty()) return preferred;
         if (lastSearchBudgetLimited) return List.of();
         return search(level, startFeet, goal, target, 24, 20, MAX_NODES);
@@ -117,7 +143,10 @@ public final class ServerPathfinder {
             return List.of(startFeet);
         }
         List<BlockPos> preferred = search(level, startFeet,
-                validGoal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20, NEAR_SEARCH_NODES);
+                validGoal.and(pos -> !isScaffoldingStand(level, pos)
+                        && narrowVerticalSides(level, pos) < 3
+                        && !isNearDeepDrop(level, pos)),
+                target, 24, 20, NEAR_SEARCH_NODES);
         if (!preferred.isEmpty()) return preferred;
         if (lastSearchBudgetLimited) return List.of();
         return search(level, startFeet, validGoal, target, 24, 20, MAX_NODES);
@@ -222,11 +251,12 @@ public final class ServerPathfinder {
             closed.put(current.pos, current.g);
             if (current.g != gScore.getOrDefault(current.pos, Integer.MAX_VALUE)) continue;
             if (++expanded > nodeLimit) break;
-            if (tickNodesRemaining <= 0) {
+            if (tickNodesRemaining <= 0 || (perBotBudgetActive && botNodesRemaining <= 0)) {
                 lastSearchBudgetLimited = true;
                 break;
             }
             tickNodesRemaining--;
+            if (perBotBudgetActive) botNodesRemaining--;
 
             if (goalTest.test(current.pos)) {
                 goal = current.pos;
@@ -234,6 +264,10 @@ public final class ServerPathfinder {
             }
 
             for (Neighbor neighbor : neighbors(level, current.pos, minX, maxX, minY, maxY, minZ, maxZ)) {
+                // 禁止穿行三面封堵的 1x1 狭窄夹缝/死胡同（除非该格本身就是寻路终点）
+                if (narrowVerticalSides(level, neighbor.pos) >= 3 && !goalTest.test(neighbor.pos)) {
+                    continue;
+                }
                 int stepCost = neighbor.cost;
                 if (softObstacles.contains(neighbor.pos)) stepCost += COLLAB_SOFT_OBSTACLE_COST;
                 stepCost += narrowPenalty(level, neighbor.pos);
@@ -342,8 +376,8 @@ public final class ServerPathfinder {
                     }
                 }
                 if (clear) {
-                    if (drop >= 2 && !hasPitEscape(level, down)) {
-                        // 不跳进 2~3 格深的死坑：落点必须能同层走出或 1 格跳出。
+                    if (!hasPitEscape(level, down)) {
+                        // 即使是 1 格下落，若下方头顶受阻且无同层出口也不跳进去，防止掉入低矮死槽卡死。
                         break;
                     }
                     result.add(new Neighbor(down,
@@ -434,8 +468,8 @@ public final class ServerPathfinder {
 
     private static int narrowPenalty(ServerLevel level, BlockPos feet) {
         int blocked = narrowSides(level, feet);
-        int penalty = blocked * 3;
-        if (!isHeadClearForJump(level, feet)) penalty += 12;
+        int penalty = blocked >= 3 ? 60 : (blocked == 2 ? 18 : blocked * 3);
+        if (!isHeadClearForJump(level, feet)) penalty += 35;
         return penalty;
     }
 

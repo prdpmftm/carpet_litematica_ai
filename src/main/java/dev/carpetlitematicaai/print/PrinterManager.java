@@ -94,6 +94,7 @@ public final class PrinterManager {
                     .thenComparing(PrinterJob::collabTieKey));
         }
         for (PrinterJob job : snapshot) {
+            dev.carpetlitematicaai.movement.ServerPathfinder.beginBotTick();
             try {
                 job.tick(s);
                 job.tickHud();
@@ -104,6 +105,8 @@ public final class PrinterManager {
                 // 绝不让一个坏任务拖垮服务器 tick；直接把异常原因留在任务状态里
                 CarpetLitematicaAiMod.LOGGER.error("打印任务 {} 发生异常，已停止", job.playerName(), e);
                 job.fail("任务异常：" + e.getClass().getSimpleName() + ": " + e.getMessage());
+            } finally {
+                dev.carpetlitematicaai.movement.ServerPathfinder.endBotTick();
             }
         }
         if (tickCounter % 40 == 0) TaskPersistence.saveJobs(JOBS.values());

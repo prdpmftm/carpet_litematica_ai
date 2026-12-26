@@ -323,24 +323,41 @@ public final class PrinterJob {
         return player != null && player.isAlive();
     }
 
-    /** 供协作层屏障使用的跨层/暂时等待集合；其他玩家/假人占用或非流体权限关闭仍阻塞屏障。 */
+    /**
+     * 严格判定某目标在逐层推进时是否允许暂缓到上层回填：
+     * 仅允许真正无法还原的 hardBlocked、流动流体、流体权限关闭、以及明确依赖上层的项；
+     * 绝不跳过普通缺块、DEFERRED_REACH 或其他假人仍在处理的同层方块，确保当前层完整后再上楼。
+     */
+    private boolean canSkipForLayerAdvance(BlockPos rel, int layer) {
+        if (hardBlocked.containsKey(rel)) return true;
+        BlockTarget target = schematic.targets().get(rel);
+        if (target == null || target.skipVerification() || target.fluidFlow()) return true;
+        WaitInfo info = waitReasons.get(rel);
+        if (info == null || info.kind() != WaitKind.SOFT) return false;
+        String message = info.message();
+        if (message == null) return false;
+        if (message.contains("fakeplayerPrinterAllowFluid")) return true;
+        if (message.contains("流体依赖上层")) return true;
+        if (message.contains("铁轨形状受跨层") || message.contains("铁轨形状暂被邻居改写")) return true;
+        if (message.contains("侦测器等待面前的方块就位")) {
+            BlockPos front = redstone.frontDependency(rel);
+            return front != null && front.getY() > layer;
+        }
+        if (message.contains("等待水域先形成")) return true;
+        return false;
+    }
+
+    /** 供协作层屏障使用的严格可跳过集合（仅含不可还原与明确依赖上层的目标）。 */
     public Set<BlockPos> collabBarrierSkips() {
+        return collabBarrierSkips(currentLayer);
+    }
+
+    public Set<BlockPos> collabBarrierSkips(int layer) {
         Set<BlockPos> result = new LinkedHashSet<>(hardBlocked.keySet());
-        for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
-            WaitInfo info = entry.getValue();
-            if (info.kind() == WaitKind.DEFERRED_REACH) {
-                result.add(entry.getKey());
-                continue;
+        for (BlockPos rel : waitReasons.keySet()) {
+            if (canSkipForLayerAdvance(rel, layer)) {
+                result.add(rel);
             }
-            if (info.kind() != WaitKind.SOFT) {
-                if (info.skippable()) result.add(entry.getKey());
-                continue;
-            }
-            String message = info.message();
-            if ((message.contains("权限") && !message.contains("fakeplayerPrinterAllowFluid"))
-                    || message.contains("其他玩家")
-                    || message.contains("其他假人") || message.contains("协作")) continue;
-            result.add(entry.getKey());
         }
         return result;
     }
@@ -712,8 +729,12 @@ public final class PrinterJob {
         collabLastPlaced = placedCount;
         collabLastBroken = brokenCount;
         collabLastScaffoldBlocks = scaffoldBlocks;
-        if (activeTarget != null && now - collabLastProgressAt > PrinterSettings.collabLeaseTicks()) {
-            yieldActiveForCollab("长时间无进展，让出租约", true);
+        if (now - collabLastProgressAt > PrinterSettings.collabLeaseTicks()) {
+            if (activeTarget != null) {
+                yieldActiveForCollab("长时间无进展，让出租约", true);
+            } else {
+                collabStalled = true;
+            }
         }
         if (navigator != null && navigator.isScaffoldingAscending()) {
             collab.updateScaffoldMovement(this, navigator.scaffoldColumnX(), navigator.scaffoldColumnZ(),
@@ -883,10 +904,23 @@ public final class PrinterJob {
                 setWait(rel, WaitKind.SOFT, "含水方块等待 fakeplayerPrinterAllowFluid 权限");
                 continue;
             }
-            if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
-                    && PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
-                setWait(rel, WaitKind.SOFT, "等待其他玩家离开水化目标格");
-                continue;
+            if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG) {
+                FluidSimulator.Result wlResult = fluidCache.get(level, target.state(), world, schematic, anchor,
+                        relPos -> scopedTargets.contains(relPos));
+                if (wlResult.deferred()) {
+                    setWait(rel, WaitKind.SOFT, wlResult.summary());
+                    continue;
+                }
+                if (!wlResult.safe()) {
+                    deferredFluidSummaries.put(rel, wlResult.summary());
+                    setWait(rel, WaitKind.SOFT, "含水方块流体延后：" + wlResult.summary());
+                    continue;
+                }
+                deferredFluidSummaries.remove(rel);
+                if (PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
+                    setWait(rel, WaitKind.SOFT, "等待其他玩家离开水化目标格");
+                    continue;
+                }
             }
 
             if (target.unresolved()) {
@@ -1112,12 +1146,13 @@ public final class PrinterJob {
         }
         activeTarget = best.rel;
         activeSinceTick = tickCount;
-        collabLastProgressAt = level.getGameTime();
-        collabLastPosition = new Vec3(player.getX(), player.getY(), player.getZ());
-        collabLastPlaced = placedCount;
-        collabLastBroken = brokenCount;
-        collabLastScaffoldBlocks = scaffolds.blocksBuilt();
-        collabStalled = false;
+        if (collabLastProgressAt <= 0) {
+            collabLastProgressAt = level.getGameTime();
+            collabLastPosition = new Vec3(player.getX(), player.getY(), player.getZ());
+            collabLastPlaced = placedCount;
+            collabLastBroken = brokenCount;
+            collabLastScaffoldBlocks = scaffolds.blocksBuilt();
+        }
         collabWaitingFor = "";
         collabWaitingSince = 0;
         collabYieldReason = "";
@@ -1241,18 +1276,25 @@ public final class PrinterJob {
                         }
                     }
                 }
+                // 塔顶比目标层低 2 格以上且当前位置无法继续原地加高：拆掉旧矮塔以便另寻高处基座
+                if (world.getY() - 2 > scaffolds.currentTopY()) {
+                    requestScaffoldTeardown();
+                    return true;
+                }
                 return false;
             }
             if (scaffolds.isAccessTower()) {
                 BlockPos towerBase = scaffolds.base();
                 BlockPos towerTop = scaffolds.towerTopStandCell();
-                if (towerBase != null && towerTop != null) {
+                if (towerBase != null && towerTop != null && ServerPathfinder.isStandable(level, towerTop)) {
                     for (BlockPos accessFeet : candidates) {
                         if (Math.abs(accessFeet.getX() - towerBase.getX())
                                 + Math.abs(accessFeet.getZ() - towerBase.getZ()) != 1) continue;
                         int requiredTop = accessFeet.getY() - 1;
                         if (requiredTop > scaffolds.currentTopY()
-                                && requiredTop - scaffolds.baseY() + 1 <= ScaffoldManager.MAX_TOWER_HEIGHT) {
+                                && requiredTop - scaffolds.baseY() + 1 <= ScaffoldManager.MAX_TOWER_HEIGHT
+                                && level.getBlockState(new BlockPos(towerBase.getX(), requiredTop + 1, towerBase.getZ())).isAir()
+                                && level.getBlockState(new BlockPos(towerBase.getX(), requiredTop + 2, towerBase.getZ())).isAir()) {
                             // 回塔失败/卡在楼板边缘时，安全回到自建接入塔顶再继续加高；
                             // 这只发生在接入塔的升降通道上，不会跨越目标格或墙体。
                             player.teleportTo(towerBase.getX() + 0.5, towerTop.getY(),
@@ -1263,6 +1305,11 @@ public final class PrinterJob {
                             return true;
                         }
                     }
+                }
+                // 旧接入塔比目标层低且无法加高：拆除旧塔，防止永远停在低层脚手架
+                if (world.getY() - 2 > scaffolds.currentTopY()) {
+                    requestScaffoldTeardown();
+                    return true;
                 }
                 return false;
             }
@@ -1667,12 +1714,18 @@ public final class PrinterJob {
                     deferForBudget(rel, player, navReason);
                     return;
                 }
-                // 已就位的塔优先原地加高服务当前层，避免拆回地面重搭。
-                if (scaffolds.isReady() && scaffolds.isPlayerOnTower(player)
-                        && world.getY() - 2 > scaffolds.currentTopY()
-                        && scaffolds.retargetOrExtend(level, player, navigator, world)) {
-                    navigator.stop();
-                    return;
+                // 已就位的塔优先原地加高服务当前层；若够不到且无法原地加高，直接拆除旧矮塔重选新基座。
+                if (scaffolds.isReady()) {
+                    if (scaffolds.isPlayerOnTower(player)
+                            && world.getY() - 2 > scaffolds.currentTopY()
+                            && scaffolds.retargetOrExtend(level, player, navigator, world)) {
+                        navigator.stop();
+                        return;
+                    }
+                    if (!canInteractNow(world)) {
+                        requestScaffoldTeardown();
+                        return;
+                    }
                 }
                 if (PrinterSettings.allowScaffold() && scaffolds.isIdle()) {
                     // Level 1：优先尝试建筑边缘的短接入塔（≤16 格），上去后步行完成整层。
@@ -1785,7 +1838,8 @@ public final class PrinterJob {
                     ? waterlogBlock(player, target, world)
                     : placeBlock(player, target, world, waterloggedPhase);
             if (error != null) {
-                abortActive(rel, WaitKind.HARD, error);
+                WaitKind errKind = error.contains("流体安全复检") ? WaitKind.SOFT : WaitKind.HARD;
+                abortActive(rel, errKind, error);
                 return;
             }
             placedCount++;
@@ -1984,6 +2038,14 @@ public final class PrinterJob {
             if (companionError != null) return companionError;
         }
 
+        if (target.fluidSource()) {
+            FluidSimulator.Result check = fluidCache.get(level, expected, world, schematic, anchor,
+                    relPos -> scopedTargets.contains(relPos));
+            if (check.deferred() || !check.safe()) {
+                return "流体安全复检未通过：" + check.summary();
+            }
+        }
+
         if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
             BlockState now = level.getBlockState(world);
             if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
@@ -2049,6 +2111,11 @@ public final class PrinterJob {
                 && LayerVerifier.onlySoftPropertiesDiffer(dry, actual));
         if (!dryMatch) {
             return "含水方块已不处于干放状态";
+        }
+        FluidSimulator.Result wlCheck = fluidCache.get(level, expected, world, schematic, anchor,
+                relPos -> scopedTargets.contains(relPos));
+        if (wlCheck.deferred() || !wlCheck.safe()) {
+            return "含水方块流体安全复检未通过：" + wlCheck.summary();
         }
         if (PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
             return "等待其他玩家离开水化目标格";
@@ -2411,7 +2478,7 @@ public final class PrinterJob {
             }
         }
 
-        // 已经干放的含水方块必须完成水化，不能因为等待水桶而提前封顶。
+        // 已经干放的含水方块先做流体扩散复核：若依赖本层/下层围堵或已就绪则阻塞本层，若仅依赖上层围堵则放行推进后续回填。
         for (BlockTarget target : schematic.targets().values()) {
             if (target.state() == null || target.skipPlacement()) continue;
             if (target.relativePos().getY() > currentLayer) continue;
@@ -2423,8 +2490,41 @@ public final class PrinterJob {
             if (!level.isLoaded(world)) continue;
             if (WaterloggedPlacement.phase(target, level.getBlockState(world))
                     == WaterloggedPlacement.Phase.WATERLOG) {
-                fluidLayerNote = "本层含水方块 " + world.toShortString() + " 等待水化";
-                return true;
+                FluidSimulator.Result wlResult = fluidCache.get(level, target.state(), world, schematic, anchor,
+                        relPos -> scopedTargets.contains(relPos));
+                if (wlResult.deferred()) {
+                    fluidLayerNote = "本层含水方块 " + world.toShortString() + " " + wlResult.summary();
+                    setWait(rel, WaitKind.SOFT, wlResult.summary());
+                    return true;
+                }
+                if (wlResult.safe()) {
+                    fluidLayerNote = "本层含水方块 " + world.toShortString() + " 已具备水化条件，等待水化";
+                    setWait(rel, WaitKind.SOFT, "本层含水方块已就绪，等待水化");
+                    return true;
+                }
+                BlockPos blockerThisOrLower = null;
+                BlockPos blockerUpper = null;
+                for (BlockPos blocker : wlResult.blockerPositions()) {
+                    if (blocker.getY() <= layerWorldY) {
+                        blockerThisOrLower = blocker;
+                        break;
+                    }
+                    if (blockerUpper == null) blockerUpper = blocker;
+                }
+                if (blockerThisOrLower != null) {
+                    String reason = "含水方块等待本层围挡 @ " + blockerThisOrLower.toShortString();
+                    fluidLayerNote = "本层含水方块 " + world.toShortString() + " " + reason;
+                    setWait(rel, WaitKind.SOFT, reason);
+                    return true;
+                }
+                if (blockerUpper != null) {
+                    setWait(rel, WaitKind.SOFT,
+                            "流体依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填");
+                } else {
+                    fluidLayerNote = "本层含水方块 " + world.toShortString() + " 仍未满足安全条件：" + wlResult.summary();
+                    setWait(rel, WaitKind.SOFT, "含水方块流体延后：" + wlResult.summary());
+                    return true;
+                }
             }
         }
 
@@ -2545,8 +2645,12 @@ public final class PrinterJob {
         }
         if (tickCount < verifyAfterTick) return;
 
-        Set<BlockPos> skip = new LinkedHashSet<>(waitReasons.keySet());
-        skip.addAll(hardBlocked.keySet());
+        Set<BlockPos> skip = new LinkedHashSet<>(hardBlocked.keySet());
+        for (BlockPos rel : waitReasons.keySet()) {
+            if (canSkipForLayerAdvance(rel, currentLayer)) {
+                skip.add(rel);
+            }
+        }
         List<Mismatch> mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, currentLayer, skip, skip,
                 target -> scopedTargets.contains(target.relativePos()));
         int hard = 0, soft = 0;
@@ -2564,6 +2668,21 @@ public final class PrinterJob {
         lastVerificationSummary = "第 " + (currentLayer + 1) + " 层：HARD=" + hard + " SOFT=" + soft;
 
         if (hard > 0) {
+            // 若当前层仍有冷却中/延后的未完成方块，主动解除它们的冷却让假人立即补齐本层，绝不带缺口进入下一层
+            boolean wokeAny = false;
+            for (Mismatch mismatch : hardList) {
+                BlockPos rel = mismatch.relativePos();
+                if (retryAfter.remove(rel) != null) {
+                    waitReasons.remove(rel);
+                    wokeAny = true;
+                }
+            }
+            if (wokeAny) {
+                negativeReach.clear();
+                nextSelectionScanTick = tickCount;
+                verifyAfterTick = tickCount + 10;
+                return;
+            }
             if (layerVerifyFailures >= 3) {
                 boolean hasRealBlock = false;
                 for (Mismatch mismatch : hardList) {
