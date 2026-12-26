@@ -213,7 +213,7 @@ public final class ScaffoldManager {
         forbidden = pos -> incomingForbidden.test(pos)
                 || Math.abs(pos.getX() - accessFeet.getX()) + Math.abs(pos.getZ() - accessFeet.getZ()) != 1;
         return startTower(level, player, navigator, targetWorld, accessFeet.above(),
-                MAX_ACCESS_HEIGHT, forbidden, true);
+                MAX_TOWER_HEIGHT, forbidden, true);
     }
 
     private boolean startTower(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
