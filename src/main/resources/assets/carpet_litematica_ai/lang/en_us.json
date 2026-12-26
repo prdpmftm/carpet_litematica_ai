@@ -1,4 +1,6 @@
 {
+  "key.category.carpet_litematica_ai.main": "Litematica AI Printing",
+  "key.carpet_litematica_ai.open_panel": "Open Fake-player Printer Quick Panel",
   "carpet_litematica_ai.category.litematica_ai": "Litematica AI",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.name": "Fake Player Litematica Printer",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.desc": "Master switch for Carpet fake-player Litematica printing.",

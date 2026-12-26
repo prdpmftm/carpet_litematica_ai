@@ -1,4 +1,6 @@
 {
+  "key.category.carpet_litematica_ai.main": "Litematica AI 打印",
+  "key.carpet_litematica_ai.open_panel": "打开假人打印快捷面板",
   "carpet_litematica_ai.category.litematica_ai": "Litematica AI 打印",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.name": "假人投影打印总开关",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.desc": "开启后 Carpet 假人的 Litematica 打印任务才会运行。",

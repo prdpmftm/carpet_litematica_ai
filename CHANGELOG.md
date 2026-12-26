@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.0.12-beta
+
+### 新增
+
+- 新增可选的客户端快捷操作面板 `PrinterQuickScreen`：支持加载投影、生成/传送到假人、加入协作、选区/脚下启动、暂停/继续/停止、查看状态、手动校验、脚下补给、选区定位和常用 Carpet 规则按钮。
+- 客户端入口 `CarpetLitematicaAiClient` 注册无默认按键的快捷键分类 `carpet_litematica_ai:main`；`/fpui` 与 `/fakeplayerprintui` 客户端指令在聊天界面关闭后安全打开面板。
+- 所有按钮通过 `minecraft.player.connection.sendCommand(...)` 发送标准 `/fakeplayerprint`、`/player`、`/carpet` 指令；模组 `environment` 保持 `*`，不引入自定义网络包，专用服务端仍可正常加载。
+- 面板静态记住上次假人名、投影文件名和协作主机名；补充中英文分类/快捷键翻译键。
+
 ## 0.0.11-beta
 
 ### 修复

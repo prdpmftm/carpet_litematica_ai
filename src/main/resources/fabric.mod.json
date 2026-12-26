@@ -8,7 +8,8 @@
   "license": "MIT",
   "environment": "*",
   "entrypoints": {
-    "main": ["dev.carpetlitematicaai.CarpetLitematicaAiMod"]
+    "main": ["dev.carpetlitematicaai.CarpetLitematicaAiMod"],
+    "client": ["dev.carpetlitematicaai.client.CarpetLitematicaAiClient"]
   },
   "depends": {
     "fabricloader": ">=0.18.2",
