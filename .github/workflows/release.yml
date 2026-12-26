@@ -36,11 +36,14 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew build -Dorg.gradle.jvmargs=-Xmx4g --no-daemon --stacktrace 2>&1 | tee build.log
+          ./gradlew build -Dorg.gradle.jvmargs=-Xmx4g --no-daemon 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            ERR_MSG="$(tail -n 35 build.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')"
+            ERR_MSG="$(grep -E 'error:|FAILURE:|What went wrong:|> |Caused by:' build.log | head -n 30 | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')"
+            if [ -z "$ERR_MSG" ]; then
+              ERR_MSG="$(tail -n 30 build.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')"
+            fi
             echo "::error title=Gradle Build Failed::$ERR_MSG"
             exit "$rc"
           fi
