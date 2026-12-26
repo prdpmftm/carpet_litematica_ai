@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.4-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.4-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.5-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.5-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。
@@ -338,11 +338,61 @@ src/main/java/dev/carpetlitematicaai/
 
 ### 16.4 测试辅助文件
 
-- `scripts/make_test_schematics.py`：生成 4 个测试投影（小平台、侦测器环、水盆延后、支撑依赖）。
+- `scripts/make_test_schematics.py`：生成 7 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架）。
 - `scripts/rcon.py`：测试服用的极简 RCON 客户端。
 - `examples/schematics/`：生成好的测试投影。
 
 它们只用于测试，不参与模组打包。
+
+### 16.5 0.0.5-beta 回归记录（0.0.4 之后的 DEFERRED_REACH 回填修复）
+
+环境：Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194；无头开发服，超平坦创造/生存测试，RCON 执行命令。
+
+本轮发现并修复的缺口：目标因暂时不可达进入 `DEFERRED_REACH` 后，如果其它目标很快完成，任务会在 60 tick 冷却结束前进入最终校验（`LAYER_ASC` 下还会直接推进下一层）。即使障碍随后清除，延后目标也不会再被重试，最终误报 HARD 差异。修复后：
+
+- 只要还有可重试的 `DEFERRED_REACH` 项，就不进入逐层校验或最终校验。
+- 冷却结束或假人移动 ≥ 2 格后，延后目标重新进入候选；成功后清理延后计数。
+- 每个目标最多延后重试 3 次；第 4 次仍失败则标记为“无法还原”，避免无限重试。
+
+#### 可重复的受控回填测试
+
+用 `test_defer.litematic`（远处两个石头目标）：
+
+```mcfunction
+forceload add 352 -10 368 10
+fill 352 63 -10 368 63 10 minecraft:stone
+fill 352 64 1 368 65 1 minecraft:stone
+tp Builder 360 64 0
+carpet fakeplayerPrinterAllowScaffold false
+carpet fakeplayerPrinterBuildOrder NEAREST_FIRST
+fakeplayerprint load test_defer.litematic
+fakeplayerprint start Builder 360 64 -6
+```
+
+等待约 1.5 秒，`status` 应显示已有 1 个目标延后、任务仍在运行而不是“最终校验”。随后清除墙体并把假人放到走廊：
+
+```mcfunction
+fill 352 64 1 368 65 1 minecraft:air
+tp Builder 360 64 1
+```
+
+冷却结束后应自动回填第二个目标，最终完成 2/2。把构建顺序切到 `LAYER_ASC` 重复同一流程，也应完成 2/2 且层校验 `HARD=0`。若保留墙体不放行，约 10 秒后应结束为 BLOCKED，状态显示“连续 4 次临时不可达”，日志中共 4 次延后记录、第 4 次后停止重试，不再无限循环。
+
+#### 本轮回归结果
+
+| 测试 | 设置 | 结果 |
+|---|---|---|
+| `DEFERRED_REACH` 回填（全局顺序） | 临时墙，1.5 秒后清除并换位 | 完成 2/2 |
+| `DEFERRED_REACH` 回填（逐层） | 同上，`LAYER_ASC` | 完成 2/2，层校验 HARD=0 |
+| 永久不可达终止 | 墙不移除，`LAYER_ASC` | 重试 3 次后 BLOCKED，HARD=1 |
+| 头顶阻挡 | `test_head`，2 格高屋顶挡住高处目标 | 高处目标记录“头顶受阻/暂时不可达”，低处目标正常完成；无原地反复起跳；高目标重试后明确阻塞 |
+| 低矮空间打印 | `test_small`，屋顶下从投影外围打印 | 11/11，HARD=0，SOFT=0 |
+| 缺料跳过与补料 | 生存模式只给 8 块石头，先缺 1 块再补 | 先完成其余目标，补料后 11/11 |
+| 流体延后与围堵 | `test_water_defer`，开启流体权限 | 5/5，中心为水源，侦测器/石墙位置无泄漏 |
+| 侦测器环 | `test_observer_cycle`，红石安全开启 | 放置 8，HARD=0，仅剩 2 个 SOFT 动态属性，`DONE_WITH_WARNINGS` |
+| 漏斗安全拆脚手架 | `test_tower`，生存模式，目标附近有漏斗，自带 32 脚手架 | 目标完成；漏斗为空；假人背包退回 32 脚手架；区域无脚手架残留 |
+
+说明：`test_head` 的高目标最终仍是永久不可达（屋顶阻挡脚手架基座），因此该用例验证的是“及时延后、继续可达目标、有限重试后明确报错”，而不是最终成功。低矮空间中假人若一开始站在投影内部且被已打印底层包围，仍会受限于无法跳跃；本次低矮空间成功用例按文档要求把假人放在投影外围。
 
 ---
 

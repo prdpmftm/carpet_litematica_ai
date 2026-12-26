@@ -11,7 +11,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 > 这不是 Baritone 的整包移植。它只重写了与“投影打印”相关的服务端逻辑，不依赖 Litematica 或 Baritone 的运行时代码，**客户端无需安装**。
 
-> **当前版本：`0.0.4-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **当前版本：`0.0.5-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -66,7 +66,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 1. 安装模组
 
-从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.4-beta.jar`，放进服务端的 `mods/`，并确认已安装：
+从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.5-beta.jar`，放进服务端的 `mods/`，并确认已安装：
 
 - Fabric API
 - Carpet（1.21.11 对应版本）
@@ -326,7 +326,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 当前进度
 
-这是 `0.0.4-beta` 测试版本，基于 `0.0.3-beta` 修复了 `/fakeplayerprint load` 无法直接加载带空格、中文或子目录投影文件名的问题。`0.0.4-beta` 已在无头开发服实测通过：带空格/中文/引号/子目录/反斜杠文件名、省略 `.litematic` 后缀、缺失文件错误提示和 `../` 越界拒绝。`0.0.3-beta` 已重点修复假人被头上方块挡住后原地顶头卡死停止打印的问题，并补全头部净空校验、替代站位让位与 `DEFERRED_REACH` 临时延后回填机制。`0.0.2-beta` 已在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：新规则与指令注册、选区对齐/子区域打印、三种构建顺序完成 `test_small`（11/11），以及高空脚手架连续服务 10 个目标并在完成后安全清理。`0.0.3-beta` 的头顶阻挡修复及完整回归建议先在测试存档中验证。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+这是 `0.0.5-beta` 测试版本，基于 `0.0.4-beta` 修复了 `DEFERRED_REACH` 目标在冷却结束前就被逐层校验或最终校验提前放弃的问题：现在会等待冷却并回填，永久不可达时最多重试 3 次后明确报错。`0.0.5-beta` 已在无头开发服完成延后回填、头顶受阻、低矮空间、缺料补料、流体围堵、侦测器环及漏斗安全拆脚手架等回归。`0.0.4-beta` 已实测通过带空格/中文/引号/子目录/反斜杠文件名、省略 `.litematic` 后缀、缺失文件错误提示和 `../` 越界拒绝。`0.0.3-beta` 重点修复假人被头上方块挡住后原地顶头卡死停止打印的问题，并补全头部净空校验、替代站位让位与 `DEFERRED_REACH` 临时延后回填机制。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ### 已知限制
 
@@ -378,8 +378,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 发布产物：
 
-- `build/libs/carpet_litematica_ai-0.0.4-beta.jar`
-- `build/libs/carpet_litematica_ai-0.0.4-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.5-beta.jar`
+- `build/libs/carpet_litematica_ai-0.0.5-beta-sources.jar`
 
 `libs/carpet.jar` 只用于编译和开发服，不会打进模组 jar。项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment `1.21.11:2025.12.20`。
 

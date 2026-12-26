@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成两个用于单元/游戏内测试的 .litematic：小平台（含楼梯方向）与观察者链。"""
+"""生成用于游戏内测试的 .litematic：打印机行为、安全路径与寻路回归场景。"""
 import gzip, os, struct
 
 TAG_INT, TAG_LONG, TAG_STRING, TAG_LIST, TAG_COMPOUND, TAG_LONG_ARRAY = 3, 4, 8, 9, 10, 12
@@ -191,6 +191,38 @@ def main():
     mapping4 = {(0, 0, 0): "stone", (1, 0, 0): "wall_torch"}
     indices4 = indices_from_map(size4, mapping4, {"air": 0, "stone": 1, "wall_torch": 2})
     write_schematic(os.path.join(outdir, "test_support.litematic"), "test_support", size4, palette4, indices4)
+
+    # 5) 临时不可达：近处目标被墙挡住，远处目标可达。用于验证 DEFERRED_REACH
+    #    在冷却结束后能回来补齐，以及 LAYER_ASC 不会在延后项仍可重试时提前推进。
+    size5 = (1, 1, 12)
+    palette5 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping5 = {(0, 0, 0): "stone", (0, 0, 11): "stone"}
+    indices5 = indices_from_map(size5, mapping5, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_defer.litematic"), "test_defer", size5, palette5, indices5)
+
+    # 6) 头顶阻挡：高目标位于 2 格高屋顶上方，低处目标在屋顶外。用于验证
+    #    假人不会在屋顶下反复顶头起跳，会延后高目标并继续打印低处目标。
+    size6 = (1, 9, 13)
+    palette6 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping6 = {(0, 8, 4): "stone", (0, 0, 12): "stone"}
+    indices6 = indices_from_map(size6, mapping6, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_head.litematic"), "test_head", size6, palette6, indices6)
+
+    # 7) 单柱脚手架：高处单目标，配合目标附近的漏斗验证漏斗安全拆除。
+    size7 = (1, 8, 1)
+    palette7 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping7 = {(0, 7, 0): "stone"}
+    indices7 = indices_from_map(size7, mapping7, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_tower.litematic"), "test_tower", size7, palette7, indices7)
 
 if __name__ == "__main__":
     main()

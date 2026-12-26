@@ -67,6 +67,7 @@ public final class PrinterJob {
 
     private static final int MAX_TICKETS = 512;
     private static final int MAX_ACTIONS_PER_TARGET = 10;
+    private static final int MAX_DEFERRED_RETRIES = 3;
     private static final int TICKET_RADIUS = 1;
     private static final int DEFERRED_REACH_COOLDOWN = 60;
     private static final int DEFERRED_REACH_MOVED_COOLDOWN = 15;
@@ -113,6 +114,7 @@ public final class PrinterJob {
     private final Map<BlockPos, String> hardBlocked = new LinkedHashMap<>();
     private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
     private final Map<BlockPos, BlockPos> deferredReachFrom = new HashMap<>();
+    private final Map<BlockPos, Integer> deferAttempts = new HashMap<>();
     private final Map<BlockPos, Integer> targetAttempts = new HashMap<>();
     private final Map<BlockPos, String> deferredFluidSummaries = new LinkedHashMap<>();
     private final Set<BlockPos> softPending = new LinkedHashSet<>();
@@ -362,6 +364,7 @@ public final class PrinterJob {
                 clearWait(rel);
                 softPending.remove(rel);
                 targetAttempts.remove(rel);
+                deferAttempts.remove(rel);
                 if (target.fluidSource()) deferredFluidSummaries.remove(rel);
                 continue;
             }
@@ -813,6 +816,7 @@ public final class PrinterJob {
         clearWait(rel);
         softPending.remove(rel);
         targetAttempts.remove(rel);
+        deferAttempts.remove(rel);
         pendingAbort = false;
         pendingAbortKind = null;
         pendingAbortMessage = "";
@@ -851,6 +855,20 @@ public final class PrinterJob {
      */
     private void deferReach(BlockPos rel, ServerPlayer player, String reason) {
         String msg = (reason == null || reason.isBlank()) ? "头顶受阻/暂时不可达" : reason;
+        int attempts = deferAttempts.merge(rel, 1, Integer::sum);
+        if (attempts > MAX_DEFERRED_RETRIES) {
+            String blockedReason = "连续 " + attempts + " 次临时不可达：" + msg;
+            deferAttempts.remove(rel);
+            targetAttempts.remove(rel);
+            retryAfter.remove(rel);
+            deferredReachFrom.remove(rel);
+            waitReasons.remove(rel);
+            hardBlocked.put(rel, blockedReason);
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，停止重试（{}）",
+                    playerName, rel.toShortString(), blockedReason);
+            abortActive(rel, WaitKind.HARD, blockedReason);
+            return;
+        }
         retryAfter.put(rel, tickCount + DEFERRED_REACH_COOLDOWN);
         if (player != null) {
             deferredReachFrom.put(rel, player.blockPosition().immutable());
@@ -1075,6 +1093,9 @@ public final class PrinterJob {
             }
         }
         if (hasBlockingHardWait()) return;
+        // 延后目标可能只是需要等冷却结束后重试。只要还有可重试的延后项，就不要提前进入
+        // 逐层校验或最终校验，否则冷却尚未结束就会把暂时不可达误判成永久失败。
+        if (hasPendingDeferredRetry()) return;
 
         if (!order.usesLayers()) {
             if (finalizing) {
@@ -1269,6 +1290,16 @@ public final class PrinterJob {
     private void clearWait(BlockPos rel) {
         waitReasons.remove(rel);
         deferredReachFrom.remove(rel);
+    }
+
+    /** 是否仍有等待冷却、可再次尝试的 DEFERRED_REACH 目标。 */
+    private boolean hasPendingDeferredRetry() {
+        for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
+            if (entry.getValue().kind() == WaitKind.DEFERRED_REACH && !hardBlocked.containsKey(entry.getKey())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
