@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.0.17-beta
+
+### 修复
+
+- **修复含水方块无法放置/无法水化**：
+  - `FluidSimulator` 补全原版碰撞面流体遮挡判定（`LeavesBlock`、`Block.isFaceFull`、`Shapes.mergedFaceOccludes`），修复含水树叶、半砖、楼梯、活板门、铜格栅等含水方块被误判为“水流从封闭面溢出”而无法水化的问题。
+  - 解耦含水方块干放阶段与流体权限：即使尚未开启 `fakeplayerPrinterAllowFluid`，假人也会先干放方块本体，仅在第二阶段水化时校验流体权限。
+  - 实体/含水方块放置在已有水域或岩浆格时支持直接覆盖，避免反复破坏无限水导致死循环。
+- **修复多假人协作误报“逐层校验连续失败”刷屏并卡死**：
+  - 修复 `selectAndStart()` 处于扫描节流窗口（`tickCount < nextSelectionScanTick`）或队友仍在当前层施工/持有目标租约时，`handleNoCandidate()` 误触发 `verifyLayer` 并把队友正在建造的方块全部标为 `blockingIssues` 刷屏广播的问题。
+  - 自动清理已被队友修好或落后于当前层的过期 `blockingIssues`，并对阻塞聊天广播增加每假人 100 tick 节流。
+- **雪地直接替换薄雪**：将 1 层薄雪（`minecraft:snow[layers=1]`）视为可直接覆盖的非障碍物，雪地施工无需反复先破坏降雪再放方块。
+
 ## 0.0.16-beta
 
 ### 修复
