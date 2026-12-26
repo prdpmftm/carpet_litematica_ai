@@ -300,16 +300,25 @@ public final class PrinterJob {
             if (terminalHudCount >= 2) return;
             terminalHudCount++;
         }
-        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
-        if (player == null) return;
+        List<ServerPlayer> recipients = new ArrayList<>();
+        for (ServerPlayer online : server.getPlayerList().getPlayers()) {
+            if (online instanceof EntityPlayerMPFake) {
+                if (online.getGameProfile().name().equals(playerName)) recipients.add(online);
+            } else if (online.level() == level) {
+                // 观战/操作者通常才是真正看 HUD 的人；同维度真实玩家都能看到假人任务进度。
+                recipients.add(online);
+            }
+        }
+        if (recipients.isEmpty()) return;
         if (!PrinterSettings.showHud()) {
             if (hudVisible) {
-                player.displayClientMessage(Component.empty(), true);
-                hudVisible = false;
+                for (ServerPlayer player : recipients) player.displayClientMessage(Component.empty(), true);
             }
+            hudVisible = false;
             return;
         }
-        player.displayClientMessage(Component.literal(hudLine()), true);
+        Component line = Component.literal(hudLine());
+        for (ServerPlayer player : recipients) player.displayClientMessage(line, true);
         hudVisible = true;
     }
 
