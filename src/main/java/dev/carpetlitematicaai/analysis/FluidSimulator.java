@@ -5,13 +5,18 @@ import dev.carpetlitematicaai.litematic.FluidTargets;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -93,9 +98,14 @@ public final class FluidSimulator {
                 break;
             }
 
+            BlockState fromState = cell.pos.equals(source)
+                    ? sourceState
+                    : (level.isLoaded(cell.pos) ? level.getBlockState(cell.pos) : sourceState);
+
             BlockPos below = cell.pos.below();
             if (below.getY() >= level.getMinY()) {
-                boolean belowOpen = isOpen(level, below, fluid);
+                boolean blockedDown = isFaceBlockedForFluid(level, cell.pos, fromState, Direction.DOWN, below);
+                boolean belowOpen = !blockedDown && isOpen(level, below, fluid);
                 if (belowOpen) {
                     if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
                             blockerPositions, waterPlantPositions, targetScope)) {
@@ -110,8 +120,9 @@ public final class FluidSimulator {
             }
 
             if (cell.horizontal >= maxSpread) continue;
-            for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            for (Direction direction : Direction.Plane.HORIZONTAL) {
                 BlockPos next = cell.pos.relative(direction);
+                if (isFaceBlockedForFluid(level, cell.pos, fromState, direction, next)) continue;
                 if (!canEnter(level, next, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
                         blockerPositions, waterPlantPositions, targetScope)) continue;
                 int nextHorizontal = cell.falling ? 1 : cell.horizontal + 1;
@@ -122,6 +133,21 @@ public final class FluidSimulator {
 
         return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0],
                 Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions), false);
+    }
+
+    /**
+     * 按原版流体碰撞面规则判定流体能否从 fromPos 沿 dir 穿出到 toPos。
+     * 含水树叶、半砖底/顶面、楼梯背面与底面、闭合活板门等完整碰撞面会阻挡水流流出。
+     */
+    private static boolean isFaceBlockedForFluid(ServerLevel level, BlockPos fromPos, BlockState fromState,
+                                                 Direction dir, BlockPos toPos) {
+        if (fromState.getBlock() instanceof LeavesBlock) return true;
+        VoxelShape fromShape = fromState.getCollisionShape(level, fromPos);
+        if (Block.isFaceFull(fromShape, dir)) return true;
+        if (!level.isLoaded(toPos)) return false;
+        BlockState toState = level.getBlockState(toPos);
+        VoxelShape toShape = toState.getCollisionShape(level, toPos);
+        return Shapes.mergedFaceOccludes(fromShape, toShape, dir);
     }
 
     private static void enqueue(BlockPos pos, int horizontal, boolean falling, Map<BlockPos, Integer> strength,

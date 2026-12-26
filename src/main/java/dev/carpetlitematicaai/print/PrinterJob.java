@@ -148,6 +148,7 @@ public final class PrinterJob {
     private final Map<BlockPos, String> hardBlocked = new LinkedHashMap<>();
     private final Map<BlockPos, String> blockingIssues = new LinkedHashMap<>();
     private final Map<BlockPos, Integer> blockingRetryAfter = new HashMap<>();
+    private int lastBlockingBroadcastTick = Integer.MIN_VALUE;
     private final Map<BlockPos, Integer> railCheckDue = new LinkedHashMap<>();
     private final Map<BlockPos, Integer> railFixAttempts = new HashMap<>();
     private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
@@ -708,6 +709,8 @@ public final class PrinterJob {
             verifyAfterTick = tickCount;
             softPending.clear();
             fluidLayerNote = "";
+            blockingIssues.keySet().removeIf(pos -> pos.getY() < currentLayer);
+            blockingRetryAfter.keySet().removeIf(pos -> pos.getY() < currentLayer);
         }
         if (activeTarget != null) {
             if (!collab.refreshTarget(this, activeTarget)) {
@@ -900,7 +903,7 @@ public final class PrinterJob {
                 if (tickCount < blockingRetryAfter.getOrDefault(rel, 0)) continue;
             }
 
-            if (waterloggedPhase != WaterloggedPlacement.Phase.NORMAL && !PrinterSettings.allowFluid()) {
+            if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG && !PrinterSettings.allowFluid()) {
                 setWait(rel, WaitKind.SOFT, "含水方块等待 fakeplayerPrinterAllowFluid 权限");
                 continue;
             }
@@ -970,9 +973,17 @@ public final class PrinterJob {
             }
 
             boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
+            boolean replaceableThinSnow = !target.fluid()
+                    && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnowLayer(actual);
+            boolean replaceableLiquid = !target.fluid()
+                    && FluidTargets.isLiquidBlock(actual)
+                    && target.state() != null
+                    && !FluidSimulator.isFragile(target.state(), actual.getFluidState().getType());
             boolean obstacle = !actual.isAir()
                     && waterloggedPhase != WaterloggedPlacement.Phase.WATERLOG
-                    && !waterPlantReplaceWater;
+                    && !waterPlantReplaceWater
+                    && !replaceableThinSnow
+                    && !replaceableLiquid;
             boolean observer = PrinterSettings.redstoneSafety() && redstone.isObserver(rel);
             if (observer && !redstone.isCycleObserver(rel)) {
                 BlockPos front = redstone.frontDependency(rel);
@@ -1520,7 +1531,7 @@ public final class PrinterJob {
         return false;
     }
 
-    /** 记录需要阻止层推进的目标，并只在新阻塞时广播一次坐标与原因。 */
+    /** 记录需要阻止层推进的目标，并节流广播坐标与原因（避免多格阻塞刷屏聊天栏）。 */
     private void markBlocking(BlockPos rel, String reason) {
         String previous = blockingIssues.putIfAbsent(rel, reason);
         blockingRetryAfter.put(rel, tickCount + BLOCKING_RETRY_TICKS);
@@ -1530,8 +1541,39 @@ public final class PrinterJob {
         BlockPos world = target == null ? rel : schematic.toWorld(anchor, target);
         String message = "Carpet Litematica AI：假人 " + playerName + " 的目标 " + world.toShortString()
                 + " 阻塞，已停止继续上一层：" + reason;
-        server.getPlayerList().broadcastSystemMessage(Component.literal(message), false);
         CarpetLitematicaAiMod.LOGGER.warn(message);
+        if (tickCount - lastBlockingBroadcastTick >= 100) {
+            lastBlockingBroadcastTick = tickCount;
+            server.getPlayerList().broadcastSystemMessage(Component.literal(message), false);
+        }
+    }
+
+    /** 清理已被队友或玩家修复、或已落后于当前层的过期阻塞记录，防止假人永久卡在旧层。 */
+    private void pruneResolvedBlockingIssues() {
+        if (blockingIssues.isEmpty()) return;
+        Iterator<BlockPos> it = blockingIssues.keySet().iterator();
+        while (it.hasNext()) {
+            BlockPos rel = it.next();
+            if (buildOrder().usesLayers() && !finalizing && rel.getY() < currentLayer) {
+                it.remove();
+                blockingRetryAfter.remove(rel);
+                clearWait(rel);
+                continue;
+            }
+            BlockTarget target = schematic.targets().get(rel);
+            if (target == null) {
+                it.remove();
+                blockingRetryAfter.remove(rel);
+                clearWait(rel);
+                continue;
+            }
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (level.isLoaded(world) && isTargetSatisfied(target, world, level.getBlockState(world))) {
+                it.remove();
+                blockingRetryAfter.remove(rel);
+                clearWait(rel);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1605,7 +1647,7 @@ public final class PrinterJob {
             return;
         }
 
-        if (waterloggedPhase != WaterloggedPlacement.Phase.NORMAL && !PrinterSettings.allowFluid()) {
+        if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG && !PrinterSettings.allowFluid()) {
             abortActive(rel, WaitKind.SOFT, "含水方块等待 fakeplayerPrinterAllowFluid 权限");
             return;
         }
@@ -1668,9 +1710,17 @@ public final class PrinterJob {
         }
 
         boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
+        boolean replaceableThinSnow = !target.fluid()
+                && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnowLayer(actual);
+        boolean replaceableLiquid = !target.fluid()
+                && FluidTargets.isLiquidBlock(actual)
+                && target.state() != null
+                && !FluidSimulator.isFragile(target.state(), actual.getFluidState().getType());
         boolean obstacle = !actual.isAir()
                 && waterloggedPhase != WaterloggedPlacement.Phase.WATERLOG
-                && !waterPlantReplaceWater;
+                && !waterPlantReplaceWater
+                && !replaceableThinSnow
+                && !replaceableLiquid;
         if (obstacle) {
             if (!PrinterSettings.allowBreak()) {
                 abortActive(rel, WaitKind.HARD, "破坏权限关闭（fakeplayerPrinterAllowBreak=false）");
@@ -2571,6 +2621,7 @@ public final class PrinterJob {
     }
 
     private void handleNoCandidate(ServerPlayer player) {
+        pruneResolvedBlockingIssues();
         BuildOrder order = buildOrder();
         if (PrinterSettings.allowScaffold() && !scaffolds.isTearingDown()) {
             // 本层目标都被延后时，仍要主动维护接入塔；否则塔顶会停在低层，
@@ -2607,6 +2658,8 @@ public final class PrinterJob {
                 return;
             }
         }
+        // selectAndStart 尚未到扫描窗口（只是节流跳过）时，不要误跑逐层校验导致把正常方块标成阻塞
+        if (!finalizing && tickCount < nextSelectionScanTick) return;
         if (hasBlockingHardWait()) return;
         if (!blockingIssues.isEmpty()) return;
         if (!railCheckDue.isEmpty()) return;
@@ -2635,6 +2688,24 @@ public final class PrinterJob {
             if (tickCount < verifyAfterTick) return;
             finalizeStep(player);
             return;
+        }
+
+        // 多假人协作：只要还有队友正在本层施工或补货，耐心等待，绝不把队友正在建的方块误报成“逐层校验连续失败”
+        if (collab != null) {
+            for (PrinterJob member : collab.members().values()) {
+                if (member == this || member.state() != State.RUNNING) continue;
+                if (member.restockItem != null) {
+                    layerVerifyFailures = 0;
+                    verifyAfterTick = tickCount + 10;
+                    return;
+                }
+                BlockPos active = member.activeTarget();
+                if (active != null && active.getY() <= currentLayer && member.isCollabAvailable()) {
+                    layerVerifyFailures = 0;
+                    verifyAfterTick = tickCount + 10;
+                    return;
+                }
+            }
         }
 
         if (blockLayerForCurrentFluid(anchor.getY() + currentLayer)) return;
@@ -2670,12 +2741,22 @@ public final class PrinterJob {
         if (hard > 0) {
             // 若当前层仍有冷却中/延后的未完成方块，主动解除它们的冷却让假人立即补齐本层，绝不带缺口进入下一层
             boolean wokeAny = false;
+            boolean anyLeasedByOther = false;
             for (Mismatch mismatch : hardList) {
                 BlockPos rel = mismatch.relativePos();
+                if (collab != null && collab.targetOwner(rel) != null && !collab.ownsTarget(this, rel)) {
+                    anyLeasedByOther = true;
+                    continue;
+                }
                 if (retryAfter.remove(rel) != null) {
                     waitReasons.remove(rel);
                     wokeAny = true;
                 }
+            }
+            if (anyLeasedByOther) {
+                layerVerifyFailures = 0;
+                verifyAfterTick = tickCount + 10;
+                return;
             }
             if (wokeAny) {
                 negativeReach.clear();
@@ -2687,6 +2768,9 @@ public final class PrinterJob {
                 boolean hasRealBlock = false;
                 for (Mismatch mismatch : hardList) {
                     BlockPos rel = mismatch.relativePos();
+                    if (collab != null && collab.targetOwner(rel) != null && !collab.ownsTarget(this, rel)) {
+                        continue;
+                    }
                     BlockTarget target = schematic.targets().get(rel);
                     if (target != null && target.state() != null && RailSupport.isRail(target.state())) {
                         BlockPos world = schematic.toWorld(anchor, target);
