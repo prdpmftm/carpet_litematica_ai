@@ -41,5 +41,13 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "Printer Build Order",
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC: bottom-up layers; NEAREST_FIRST: nearest target first; CLUSTER_BFS: connected clusters with BFS order.",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "Printer Place Delay",
-  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "Ticks between place/break actions (0-100)."
+  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "Ticks between place/break actions (0-100).",
+  "carpet_litematica_ai.rule.fakeplayerPrinterPreClearAir.name": "Printer Pre-Clear Air",
+  "carpet_litematica_ai.rule.fakeplayerPrinterPreClearAir.desc": "Automatically excavate non-air blocks inside schematic air regions top-down before printing.",
+  "carpet_litematica_ai.rule.fakeplayerPrinterAutoDigEscape.name": "Printer Auto Dig Escape",
+  "carpet_litematica_ai.rule.fakeplayerPrinterAutoDigEscape.desc": "Automatically mine non-schematic obstructing blocks when the fake player is blocked or trapped.",
+  "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.name": "Printer Realistic Mining",
+  "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.desc": "Auto-equip the best tool, mine with vanilla break progress and durability loss, and pause when inventory is full or tool durability is low.",
+  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.name": "Printer Tool Min Durability",
+  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.desc": "Minimum remaining durability to preserve on tools before pausing mining (0 disables protection)."
 }

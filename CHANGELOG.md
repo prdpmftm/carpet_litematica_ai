@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.0.19-beta
+
+### 修复
+
+- **修复启动崩溃（`NullPointerException: No language key provided for carpet.rule.fakeplayerPrinterPreClearAir.desc`）**：补全 `0.0.18-beta` 新增 4 条挖掘相关 Carpet 规则在 `en_us.json` 与 `zh_cn.json` 中的中英文翻译键（`.name` / `.desc`）。
+
 ## 0.0.18-beta
 
 ### 新增
