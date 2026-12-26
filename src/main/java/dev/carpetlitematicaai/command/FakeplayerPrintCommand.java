@@ -13,6 +13,7 @@ import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.print.PrinterJob;
 import dev.carpetlitematicaai.print.PrinterManager;
+import dev.carpetlitematicaai.print.PrintPreview;
 import dev.carpetlitematicaai.print.SupplyPointManager;
 import dev.carpetlitematicaai.region.RegionClip;
 import dev.carpetlitematicaai.region.RegionManager;
@@ -23,6 +24,9 @@ import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.ChatFormatting;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
@@ -163,6 +167,17 @@ public final class FakeplayerPrintCommand {
                         .suggests(JOB_NAMES)
                         .executes(ctx -> status(ctx, StringArgumentType.getString(ctx, "fakeplayerName")))));
 
+        root.then(Commands.literal("preview")
+                .executes(ctx -> preview(ctx, null))
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .executes(ctx -> preview(ctx, StringArgumentType.getString(ctx, "fakeplayerName")))));
+
+        root.then(Commands.literal("gui")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(JOB_NAMES)
+                        .executes(ctx -> gui(ctx, StringArgumentType.getString(ctx, "fakeplayerName")))));
+
         root.then(Commands.literal("pause")
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
                         .suggests(JOB_NAMES)
@@ -187,6 +202,10 @@ public final class FakeplayerPrintCommand {
 
     private static void error(CommandContext<CommandSourceStack> ctx, String text) {
         ctx.getSource().sendFailure(Component.literal(text));
+    }
+
+    private static void replyComponent(CommandContext<CommandSourceStack> ctx, Component component) {
+        ctx.getSource().sendSuccess(() -> component, false);
     }
 
     private static int load(CommandContext<CommandSourceStack> ctx) {
@@ -672,6 +691,10 @@ public final class FakeplayerPrintCommand {
         if (name != null) {
             PrinterJob job = PrinterManager.getJob(name);
             if (job == null) {
+                if (PrinterManager.hasPendingTask(name)) {
+                    reply(ctx, "假人 " + name + " 有已保存的打印任务；使用 /fakeplayerprint resume " + name + " 恢复。");
+                    return 1;
+                }
                 error(ctx, "假人 " + name + " 没有打印任务");
                 return 0;
             }
@@ -701,12 +724,128 @@ public final class FakeplayerPrintCommand {
                 reply(ctx, "  - " + job.playerName() + "：" + lines.get(0) + (lines.size() > 1 ? "；" + lines.get(1) : ""));
             }
         }
+        if (!PrinterManager.pendingTaskNames().isEmpty()) {
+            reply(ctx, "已保存、可恢复的任务：" + String.join("，", PrinterManager.pendingTaskNames())
+                    + "；使用 /fakeplayerprint resume <假人>");
+        }
         return 1;
+    }
+
+    private static int preview(CommandContext<CommandSourceStack> ctx, String name) {
+        LitematicSchematic schematic = PrinterManager.loadedSchematic();
+        if (schematic == null) {
+            error(ctx, "请先使用 /fakeplayerprint load <file> 加载投影");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getLevel();
+        ServerPlayer player = null;
+        if (name != null) {
+            player = ctx.getSource().getServer().getPlayerList().getPlayerByName(name);
+            if (player == null) {
+                error(ctx, "找不到玩家 " + name + "；请先 /player " + name + " spawn");
+                return 0;
+            }
+            if (!(player instanceof EntityPlayerMPFake)) {
+                error(ctx, name + " 不是 Carpet 假人");
+                return 0;
+            }
+            level = (ServerLevel) player.level();
+        } else {
+            player = ctx.getSource().getPlayer();
+        }
+        RegionSelection sel = RegionManager.selection();
+        BlockPos anchor = null;
+        RegionClip clip = null;
+        if (sel.complete() && sel.matchesDimension(level)) {
+            if (sel.mode() == RegionSelection.Mode.ALIGN) {
+                anchor = sel.min();
+            } else {
+                if (sel.origin() == null) {
+                    error(ctx, "子区域模式需要投影原点：/fakeplayerprint region origin <x> <y> <z>");
+                    return 0;
+                }
+                anchor = sel.origin();
+                clip = sel.clipFor(schematic, anchor);
+                if (clip == null) {
+                    error(ctx, "选区与按该原点放置的投影没有交集");
+                    return 0;
+                }
+            }
+        } else if (name != null && sel.complete()) {
+            error(ctx, "选区与假人不在同一维度；无法据此预览");
+            return 0;
+        } else if (player != null) {
+            // 没有选区时，用假人/执行者当前位置作为预览锚点；只影响流体与材料核对，不启动任务。
+            anchor = player.blockPosition();
+        }
+        for (String line : PrintPreview.lines(schematic, PrinterManager.loadedAnalysis(),
+                level, anchor, clip, player)) {
+            reply(ctx, line);
+        }
+        return 1;
+    }
+
+    private static int gui(CommandContext<CommandSourceStack> ctx, String name) {
+        PrinterJob job = PrinterManager.getJob(name);
+        if (job == null) {
+            if (PrinterManager.hasPendingTask(name)) {
+                replyComponent(ctx, Component.literal("已保存任务 " + name + "  ")
+                        .append(guiButton("[恢复]", "/fakeplayerprint resume " + name, ChatFormatting.GREEN))
+                        .append(Component.literal(" "))
+                        .append(guiButton("[状态]", "/fakeplayerprint status " + name, ChatFormatting.GRAY)));
+                return 1;
+            }
+            error(ctx, "假人 " + name + " 没有打印任务");
+            return 0;
+        }
+        List<String> lines = job.statusLines();
+        replyComponent(ctx, Component.literal("—— " + name + " 打印面板 ——").withStyle(ChatFormatting.GOLD));
+        for (int i = 0; i < Math.min(4, lines.size()); i++) {
+            reply(ctx, lines.get(i));
+        }
+        boolean running = job.state() == PrinterJob.State.RUNNING;
+        boolean paused = job.state() == PrinterJob.State.PAUSED;
+        MutableComponent actions = Component.literal("操作：");
+        if (running) {
+            actions = actions.append(guiButton("[暂停]", "/fakeplayerprint pause " + name, ChatFormatting.YELLOW))
+                    .append(Component.literal(" "));
+        } else if (paused) {
+            actions = actions.append(guiButton("[继续]", "/fakeplayerprint resume " + name, ChatFormatting.GREEN))
+                    .append(Component.literal(" "));
+        }
+        actions = actions.append(guiButton("[校验]", "/fakeplayerprint verify " + name, ChatFormatting.AQUA))
+                .append(Component.literal(" "))
+                .append(guiButton("[状态]", "/fakeplayerprint status " + name, ChatFormatting.GRAY))
+                .append(Component.literal(" "))
+                .append(guiButton("[停止]", "/fakeplayerprint stop " + name, ChatFormatting.RED));
+        replyComponent(ctx, actions);
+        return 1;
+    }
+
+    private static Component guiButton(String label, String command, ChatFormatting color) {
+        return Component.literal(label).withStyle(color)
+                .withStyle(style -> style.withClickEvent(new ClickEvent.RunCommand(command)));
     }
 
     private static int pauseResume(CommandContext<CommandSourceStack> ctx, boolean resume) {
         String name = StringArgumentType.getString(ctx, "fakeplayerName");
-        boolean ok = resume ? PrinterManager.resumeJob(name) : PrinterManager.pauseJob(name);
+        boolean ok = false;
+        if (resume) {
+            ok = PrinterManager.resumeJob(name);
+            if (!ok && PrinterManager.hasPendingTask(name)) {
+                try {
+                    PrinterJob recovered = PrinterManager.resumeSavedTask(name);
+                    reply(ctx, "已从存档恢复并继续 " + name + " 的打印任务（投影 "
+                            + recovered.schematic().fileName() + "，锚点 " + recovered.anchor().toShortString() + "）");
+                    return 1;
+                } catch (Exception e) {
+                    error(ctx, "恢复存档任务失败：" + e.getMessage());
+                    return 0;
+                }
+            }
+        } else {
+            ok = PrinterManager.pauseJob(name);
+        }
         if (!ok) {
             error(ctx, "无法" + (resume ? "恢复" : "暂停") + " " + name + "：没有对应的" + (resume ? "已暂停" : "运行中") + "任务");
             return 0;

@@ -301,5 +301,25 @@ def main():
     indices10 = indices_from_map(size10, mapping10, {"air": 0, "stone": 1})
     write_schematic(os.path.join(outdir, "test_restock.litematic"), "test_restock", size10, palette10, indices10)
 
+    # 11) 跑酷回归：目标在 3 格宽缺口对岸，用于验证服务端跑酷起跳。
+    size11 = (9, 1, 1)
+    palette11 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping11 = {(8, 0, 0): "stone"}
+    indices11 = indices_from_map(size11, mapping11, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_parkour.litematic"), "test_parkour", size11, palette11, indices11)
+
+    # 12) 水平脚手架桥回归：目标在 4 格宽缺口对岸，测试桥长上限与回收。
+    size12 = (11, 1, 1)
+    palette12 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping12 = {(10, 0, 0): "stone"}
+    indices12 = indices_from_map(size12, mapping12, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_bridge.litematic"), "test_bridge", size12, palette12, indices12)
+
 if __name__ == "__main__":
     main()

@@ -42,6 +42,7 @@ public final class ServerNavigator {
     private double bestDistance = Double.MAX_VALUE;
     private int failedPathCooldown = 0;
     private String lastFailureReason = "";
+    private boolean parkourAirborne;
 
     public ServerNavigator(ServerPlayer player) {
         this.player = player;
@@ -118,6 +119,13 @@ public final class ServerNavigator {
         }
         if (repathCooldown > 0) repathCooldown--;
         if (!player.onGround()) {
+            if (parkourAirborne) {
+                // 跑酷起跳后保持前进与冲刺输入，否则在缺口上方会丢失水平速度。
+                actionPack.setForward(1.0f);
+                actionPack.setStrafing(0.0f);
+                actionPack.setSprinting(true);
+                return Status.WAITING;
+            }
             // 只清掉水平输入，让假人落到地面再继续；不打断正在进行的跳跃
             if (player.getDeltaMovement().y <= 0.0
                     && !ServerPathfinder.isStandable(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()))) {
@@ -125,6 +133,7 @@ public final class ServerNavigator {
             }
             return Status.WAITING;
         }
+        parkourAirborne = false;
 
         if (isArrived(goal, mode)) {
             lastFailureReason = "";
@@ -133,6 +142,7 @@ public final class ServerNavigator {
         }
 
         if (!goal.equals(plannedGoal) || mode != plannedMode || path.isEmpty() || index >= path.size()) {
+            if (repathCooldown > 0) return Status.WAITING;
             if (!recompute(level, goal, mode)) return Status.NO_PATH;
         }
 
@@ -173,6 +183,9 @@ public final class ServerNavigator {
         }
 
         boolean needsJump = next.getY() > feetY;
+        BlockPos previous = index > 0 && index - 1 < path.size() ? path.get(index - 1) : null;
+        int parkourGap = previous == null ? 0 : ServerPathfinder.parkourGap(previous, next);
+        boolean needsParkourJump = parkourGap > 0 && next.getY() == feetY;
         if (needsJump && !ServerPathfinder.isHeadClearForJump(level, feet)) {
             // 头顶正上方（feet + 2）有碰撞阻挡：禁止原地反复起跳，立即重算绕行路径
             stopMovementOnly();
@@ -220,6 +233,13 @@ public final class ServerNavigator {
         actionPack.setStrafing(0.0f);
         actionPack.setSprinting(true);
         actionPack.setSneaking(false);
+        if (needsParkourJump && player.onGround()) {
+            double threshold = parkourGap + 0.8;
+            if (horizontalSq <= threshold * threshold) {
+                player.jumpFromGround();
+                parkourAirborne = true;
+            }
+        }
         return Status.MOVING;
     }
 
@@ -307,10 +327,13 @@ public final class ServerNavigator {
         lastProgressPos = null;
         bestDistance = Double.MAX_VALUE;
         failedPathCooldown = 0;
+        repathCooldown = 0;
+        parkourAirborne = false;
         stopMovementOnly();
     }
 
     private void stopMovementOnly() {
+        parkourAirborne = false;
         actionPack.stopMovement();
         actionPack.setSprinting(false);
     }

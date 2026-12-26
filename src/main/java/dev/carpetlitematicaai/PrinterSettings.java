@@ -16,6 +16,7 @@ public final class PrinterSettings {
     public static boolean allowScaffold() { return PrinterRules.fakeplayerPrinterAllowScaffold; }
     public static boolean allowRestock() { return PrinterRules.fakeplayerPrinterAllowRestock; }
     public static boolean allowBlockEntityNbt() { return PrinterRules.fakeplayerPrinterAllowBlockEntityNbt; }
+    public static boolean showHud() { return PrinterRules.fakeplayerPrinterShowHud; }
     public static boolean verifyEachLayer() { return PrinterRules.fakeplayerPrinterVerifyEachLayer; }
     public static boolean redstoneSafety() { return PrinterRules.fakeplayerPrinterRedstoneSafety; }
     public static boolean hopperSafeScaffold() { return PrinterRules.fakeplayerPrinterHopperSafeScaffold; }

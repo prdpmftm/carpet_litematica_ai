@@ -39,6 +39,7 @@ public final class PrinterManager {
     private static RedstoneAnalysis loadedAnalysis;
     private static String loadedFileName = "";
     private static String previewNote = "";
+    private static long tickCounter;
 
     private PrinterManager() {}
 
@@ -51,16 +52,19 @@ public final class PrinterManager {
         loadedFileName = "";
         previewNote = "";
         RegionManager.reset();
+        tickCounter = 0;
         schematicsDir = s.getServerDirectory().resolve("config").resolve(CarpetLitematicaAiMod.MOD_ID).resolve("schematics");
         try {
             Files.createDirectories(schematicsDir);
         } catch (IOException e) {
             CarpetLitematicaAiMod.LOGGER.error("无法创建投影目录 {}", schematicsDir, e);
         }
+        TaskPersistence.init(s);
         CarpetLitematicaAiMod.LOGGER.info("投影目录：{}", schematicsDir);
     }
 
     public static void shutdown() {
+        TaskPersistence.saveJobs(JOBS.values());
         for (PrinterJob job : JOBS.values()) {
             try {
                 job.shutdown();
@@ -74,15 +78,28 @@ public final class PrinterManager {
 
     public static void tick(MinecraftServer s) {
         if (JOBS.isEmpty()) return;
+        tickCounter++;
         List<PrinterJob> snapshot = new ArrayList<>(JOBS.values());
         for (PrinterJob job : snapshot) {
             try {
                 job.tick(s);
+                job.tickHud();
+                if (job.state() != PrinterJob.State.RUNNING && job.state() != PrinterJob.State.PAUSED) {
+                    TaskPersistence.remove(job.playerName());
+                }
             } catch (Exception e) {
                 // 绝不让一个坏任务拖垮服务器 tick；直接把异常原因留在任务状态里
                 CarpetLitematicaAiMod.LOGGER.error("打印任务 {} 发生异常，已停止", job.playerName(), e);
                 job.fail("任务异常：" + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
+        }
+        if (tickCounter % 40 == 0) TaskPersistence.saveJobs(JOBS.values());
+    }
+
+    /** 供世界事件调用：只让任务内缓存把附近条目设为 dirty，不做全量重算。 */
+    public static void notifyBlockChange(ServerLevel level, BlockPos pos) {
+        for (PrinterJob job : JOBS.values()) {
+            if (job.level() == level) job.notifyBlockChange(pos);
         }
     }
 
@@ -240,24 +257,90 @@ public final class PrinterManager {
             // Carpet 混入缺失时 fabric.mod.json 的依赖检查已经会阻止启动；这里只是防御
         }
         JOBS.put(playerName, job);
+        TaskPersistence.remove(playerName);
         return job;
     }
 
     public static boolean pauseJob(String playerName) {
         PrinterJob job = JOBS.get(playerName);
-        return job != null && job.pause();
+        if (job == null || !job.pause()) return false;
+        TaskPersistence.remember(job);
+        return true;
     }
 
     public static boolean resumeJob(String playerName) {
         PrinterJob job = JOBS.get(playerName);
-        return job != null && job.resume();
+        if (job == null || !job.resume()) return false;
+        TaskPersistence.remove(playerName);
+        return true;
     }
 
     public static boolean stopJob(String playerName) {
         PrinterJob job = JOBS.remove(playerName);
         if (job == null) return false;
         job.forceStop();
+        TaskPersistence.remove(playerName);
         return true;
+    }
+
+    public static boolean hasPendingTask(String playerName) {
+        return TaskPersistence.hasPending(playerName);
+    }
+
+    public static List<String> pendingTaskNames() {
+        return TaskPersistence.pendingNames();
+    }
+
+    public static PrinterJob resumeSavedTask(String playerName) throws IOException {
+        if (server == null) throw new IOException("服务器尚未启动");
+        TaskPersistence.SavedTask saved = TaskPersistence.getPending(playerName);
+        if (saved == null) throw new IOException("没有可恢复的已保存任务");
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (player == null) {
+            throw new IOException("找不到玩家 " + playerName + "；请先 /player " + playerName + " spawn，再执行 resume");
+        }
+        if (!(player instanceof EntityPlayerMPFake fake)) {
+            throw new IOException(playerName + " 不是 Carpet 假人");
+        }
+        ServerLevel level = (ServerLevel) fake.level();
+        String currentDimension = level.dimension().identifier().toString();
+        if (!currentDimension.equals(saved.dimension())) {
+            throw new IOException("已保存任务在维度 " + saved.dimension() + "，假人当前在 " + currentDimension);
+        }
+        Path path = resolveSchematic(saved.schematic());
+        if (!Files.isRegularFile(path)) {
+            throw new IOException("恢复失败：找不到原投影 " + saved.schematic());
+        }
+        LitematicSchematic schematic = LitematicParser.load(path);
+        RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
+        RegionClip clip = saved.clip();
+        if (clip != null && clip.targets(schematic).isEmpty()) {
+            throw new IOException("恢复失败：保存的子区域与原投影没有交集");
+        }
+        PrinterJob existing = JOBS.get(playerName);
+        if (existing != null && (existing.state() == PrinterJob.State.RUNNING
+                || existing.state() == PrinterJob.State.PAUSED)) {
+            throw new IOException("假人 " + playerName + " 已有进行中的任务，不能从存档恢复");
+        }
+        PrinterJob job = new PrinterJob(playerName, schematic, analysis, level, saved.anchor(), clip);
+        if (saved.resumePos() != null && !player.blockPosition().equals(saved.resumePos())) {
+            player.teleportTo(saved.resumePos().getX() + 0.5, saved.resumePos().getY(),
+                    saved.resumePos().getZ() + 0.5);
+        }
+        job.restorePersistedState(saved.currentLayer(), saved.finalizing(), saved.placedCount(),
+                saved.brokenCount(), saved.verification(), BuildOrder.parse(saved.buildOrder()),
+                saved.waits(), saved.blocked());
+        SupplyPointManager.clear(playerName);
+        for (SupplyPointManager.SupplyPoint point : saved.supplies()) {
+            SupplyPointManager.add(playerName, point.pos(), point.label());
+        }
+        try {
+            ((ServerPlayerInterface) fake).getActionPack().stopAll();
+        } catch (Throwable ignored) {
+        }
+        JOBS.put(playerName, job);
+        TaskPersistence.remove(playerName);
+        return job;
     }
 
     public static boolean setSupply(String playerName, BlockPos pos) {

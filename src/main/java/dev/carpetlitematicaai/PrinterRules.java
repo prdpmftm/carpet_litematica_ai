@@ -38,6 +38,10 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterAllowBlockEntityNbt = true;
 
+    /** 默认开启：通过 ActionBar 显示任务进度、速度与剩余时间。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterShowHud = true;
+
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterVerifyEachLayer = true;
 

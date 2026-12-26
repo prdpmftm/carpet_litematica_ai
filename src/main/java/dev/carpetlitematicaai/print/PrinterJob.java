@@ -4,6 +4,7 @@ import carpet.patches.EntityPlayerMPFake;
 import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.analysis.FluidSimulator;
+import dev.carpetlitematicaai.analysis.FluidFlowCache;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
 import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
@@ -17,6 +18,7 @@ import dev.carpetlitematicaai.region.RegionClip;
 import dev.carpetlitematicaai.verify.LayerVerifier;
 import dev.carpetlitematicaai.verify.Mismatch;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -82,6 +84,9 @@ public final class PrinterJob {
     private static final TicketType PRINT_TICKET = new TicketType(0L,
             TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
 
+    public record PersistedWait(BlockPos rel, String kind, String message, boolean skippable) {}
+    public record PersistedBlocked(BlockPos rel, String message) {}
+
     private final MinecraftServer server;
     private final ServerLevel level;
     private final String playerName;
@@ -94,6 +99,9 @@ public final class PrinterJob {
     private final int firstScopedLayer;
     private final int lastScopedLayer;
     private final BuildScheduler scheduler;
+    private final FluidFlowCache fluidCache = new FluidFlowCache();
+    private final int scopedPlacementTotal;
+    private BuildOrder orderOverride;
 
     private State state = State.RUNNING;
     private String terminalReason = "";
@@ -144,6 +152,12 @@ public final class PrinterJob {
     private int blockEntitiesApplied = 0;
     private int blockEntitiesSkipped = 0;
     private final Set<String> blockEntityNotices = new LinkedHashSet<>();
+    private long hudLastTick;
+    private int hudLastActions;
+    private double hudSpeed;
+    private boolean hudVisible;
+    private int hudTicker;
+    private int terminalHudCount;
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip) {
@@ -162,6 +176,13 @@ public final class PrinterJob {
         }
         this.scopedTargets = scoped;
         this.scopedTotal = scoped.size();
+        int placement = 0;
+        for (BlockPos rel : scoped) {
+            BlockTarget target = schematic.targets().get(rel);
+            if (target == null || target.skipPlacement() || target.fluidFlow()) continue;
+            if (target.fluidSource() || target.primaryItem() != null) placement++;
+        }
+        this.scopedPlacementTotal = placement;
         int minLayer = Integer.MAX_VALUE;
         int maxLayer = -1;
         for (BlockPos rel : scoped) {
@@ -172,6 +193,7 @@ public final class PrinterJob {
         this.lastScopedLayer = maxLayer;
         this.currentLayer = this.firstScopedLayer;
         this.scheduler = new BuildScheduler(schematic, scoped);
+        this.scaffolds.setBlockChangeListener(fluidCache::markDirtyAround);
         this.verifyAfterTick = 5;
     }
 
@@ -194,6 +216,144 @@ public final class PrinterJob {
     public boolean finalizing() { return finalizing; }
     public int placedCount() { return placedCount; }
     public int brokenCount() { return brokenCount; }
+    public int scopedPlacementTotal() { return scopedPlacementTotal; }
+
+    /** 恢复的任务使用保存时的构建顺序；新任务跟随 Carpet 规则。 */
+    public BuildOrder buildOrder() {
+        return orderOverride == null ? PrinterSettings.buildOrder() : orderOverride;
+    }
+
+    public List<PersistedWait> persistedWaits() {
+        List<PersistedWait> result = new ArrayList<>();
+        for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
+            result.add(new PersistedWait(entry.getKey(), entry.getValue().kind().name(),
+                    entry.getValue().message(), entry.getValue().skippable()));
+        }
+        return result;
+    }
+
+    public List<PersistedBlocked> persistedBlocked() {
+        List<PersistedBlocked> result = new ArrayList<>();
+        for (Map.Entry<BlockPos, String> entry : hardBlocked.entrySet()) {
+            result.add(new PersistedBlocked(entry.getKey(), entry.getValue()));
+        }
+        return result;
+    }
+
+    public String verificationSummary() {
+        return lastVerificationSummary;
+    }
+
+    public void restorePersistedState(int layer, boolean wasFinalizing, int placed, int broken,
+                                       String verification, BuildOrder savedOrder,
+                                       List<PersistedWait> waits, List<PersistedBlocked> blocked) {
+        this.orderOverride = savedOrder;
+        this.placedCount = Math.max(0, placed);
+        this.brokenCount = Math.max(0, broken);
+        this.lastVerificationSummary = verification == null || verification.isBlank()
+                ? "尚未校验" : verification;
+        this.finalizing = wasFinalizing;
+        if (wasFinalizing) {
+            this.currentLayer = schematic.sizeY();
+        } else {
+            this.currentLayer = Math.max(firstScopedLayer, Math.min(lastScopedLayer, layer));
+        }
+        this.waitReasons.clear();
+        this.hardBlocked.clear();
+        this.deferredReachFrom.clear();
+        this.retryAfter.clear();
+        this.deferredFluidSummaries.clear();
+        this.softPending.clear();
+        if (waits != null) {
+            for (PersistedWait wait : waits) {
+                if (wait.rel() == null || !scopedTargets.contains(wait.rel())) continue;
+                WaitKind kind;
+                try {
+                    kind = WaitKind.valueOf(wait.kind());
+                } catch (IllegalArgumentException e) {
+                    kind = WaitKind.SOFT;
+                }
+                waitReasons.put(wait.rel().immutable(),
+                        new WaitInfo(kind, wait.message() == null ? "" : wait.message(), wait.skippable()));
+            }
+        }
+        if (blocked != null) {
+            for (PersistedBlocked item : blocked) {
+                if (item.rel() != null && scopedTargets.contains(item.rel())) {
+                    hardBlocked.put(item.rel().immutable(), item.message() == null ? "无法还原" : item.message());
+                }
+            }
+        }
+        this.finalIdleTicks = 0;
+        this.globalIdleTicks = 0;
+        this.verifyAfterTick = tickCount + 5;
+        this.hudSpeed = 0.0;
+        this.hudLastTick = 0;
+        this.hudLastActions = 0;
+    }
+
+    public void tickHud() {
+        hudTicker++;
+        boolean terminal = state != State.RUNNING && state != State.PAUSED;
+        if (!terminal && hudTicker % 10 != 0) return;
+        if (terminal) {
+            if (terminalHudCount >= 2) return;
+            terminalHudCount++;
+        }
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        if (player == null) return;
+        if (!PrinterSettings.showHud()) {
+            if (hudVisible) {
+                player.displayClientMessage(Component.empty(), true);
+                hudVisible = false;
+            }
+            return;
+        }
+        player.displayClientMessage(Component.literal(hudLine()), true);
+        hudVisible = true;
+    }
+
+    private void updateHudSpeed() {
+        int actions = placedCount + brokenCount;
+        if (hudLastTick <= 0) {
+            hudLastTick = tickCount;
+            hudLastActions = actions;
+            return;
+        }
+        long dt = tickCount - hudLastTick;
+        if (dt <= 0) return;
+        int delta = actions - hudLastActions;
+        double instant = delta * 20.0 / dt;
+        hudSpeed = hudSpeed <= 0.001 ? instant : hudSpeed * 0.65 + instant * 0.35;
+        hudLastTick = tickCount;
+        hudLastActions = actions;
+    }
+
+    public String hudLine() {
+        int total = Math.max(1, scopedPlacementTotal);
+        int done = Math.max(0, Math.min(scopedPlacementTotal, placedCount));
+        int percent = scopedPlacementTotal == 0 ? 100 : (int) Math.round(done * 100.0 / total);
+        String layerText;
+        if (finalizing) {
+            layerText = "最终校验";
+        } else if (!buildOrder().usesLayers()) {
+            layerText = "全局顺序";
+        } else {
+            layerText = "第 " + (Math.min(currentLayer, schematic.sizeY() - 1) + 1) + "/" + schematic.sizeY()
+                    + " 层 Y=" + (anchor.getY() + Math.min(currentLayer, schematic.sizeY() - 1));
+        }
+        String speedText = hudSpeed > 0.02 ? String.format(java.util.Locale.ROOT, "%.2f 方块/秒", hudSpeed) : "速度计算中";
+        int remaining = Math.max(0, scopedPlacementTotal - placedCount);
+        String eta = hudSpeed > 0.05
+                ? "剩余 约 " + ProgressEstimator.formatDuration(remaining / hudSpeed)
+                : "剩余 --";
+        if (state == State.RUNNING || state == State.PAUSED) {
+            return playerName + " | " + stateName() + " | " + done + "/" + scopedPlacementTotal
+                    + " (" + percent + "%) | " + layerText + " | " + speedText + " | " + eta;
+        }
+        return playerName + " | " + stateName() + " | " + done + "/" + scopedPlacementTotal
+                + " (" + percent + "%)";
+    }
 
     public boolean pause() {
         if (state != State.RUNNING) return false;
@@ -207,6 +367,10 @@ public final class PrinterJob {
         state = State.RUNNING;
         verifyAfterTick = Math.max(verifyAfterTick, tickCount + 5);
         return true;
+    }
+
+    public void notifyBlockChange(BlockPos pos) {
+        fluidCache.markDirtyAround(pos);
     }
 
     public void onSupplyChanged() {
@@ -243,6 +407,7 @@ public final class PrinterJob {
     public void tick(MinecraftServer server) {
         if (state != State.RUNNING) return;
         tickCount++;
+        if (tickCount % 10 == 0) updateHudSpeed();
         if (!PrinterSettings.enabled()) {
             stopNavigation();
             playerIssue = "fakeplayerPrinterEnabled=false，任务暂停";
@@ -299,7 +464,7 @@ public final class PrinterJob {
     // ------------------------------------------------------------------
 
     private boolean selectAndStart(ServerPlayer player) {
-        BuildOrder order = PrinterSettings.buildOrder();
+        BuildOrder order = buildOrder();
         boolean reusingScaffold = scaffolds.hasPlan() && scaffolds.isReady() && activeTarget == null;
 
         if (reusingScaffold && scaffoldOccupiesPendingTarget()) {
@@ -406,7 +571,7 @@ public final class PrinterJob {
                     setWait(rel, WaitKind.SOFT, "流体放置权限关闭（fakeplayerPrinterAllowFluid=false）");
                     continue;
                 }
-                FluidSimulator.Result result = FluidSimulator.simulate(level, target.state(), world, schematic, anchor);
+                FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor);
                 if (!result.safe()) {
                     deferredFluidSummaries.put(rel, result.summary());
                     setWait(rel, WaitKind.SOFT, "流体延后：" + result.summary());
@@ -658,7 +823,7 @@ public final class PrinterJob {
                 abortActive(rel, WaitKind.SOFT, "流体放置权限关闭");
                 return;
             }
-            FluidSimulator.Result result = FluidSimulator.simulate(level, target.state(), world, schematic, anchor);
+            FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor);
             if (!result.safe()) {
                 deferredFluidSummaries.put(rel, result.summary());
                 abortActive(rel, WaitKind.SOFT, "流体延后：" + result.summary());
@@ -729,12 +894,31 @@ public final class PrinterJob {
                             pos -> {
                                 BlockPos relPos = schematic.toRelative(anchor, pos);
                                 return relPos != null && scopedTargets.contains(relPos);
+                    })) {
+                        retryAfter.remove(rel);
+                        navigator.stop();
+                        return;
+                    }
+                    String towerError = scaffolds.takeError();
+                    int targetDy = world.getY() - player.blockPosition().getY();
+                    String bridgeError = null;
+                    if (targetDy >= 0 && targetDy <= 1
+                            && scaffolds.startBridgeToward(level, player, navigator, world,
+                            pos -> {
+                                BlockPos relPos = schematic.toRelative(anchor, pos);
+                                return relPos != null && scopedTargets.contains(relPos);
                             })) {
                         retryAfter.remove(rel);
                         navigator.stop();
                         return;
                     }
-                    String error = scaffolds.takeError();
+                    if (targetDy >= 0 && targetDy <= 1) bridgeError = scaffolds.takeError();
+                    if (targetDy >= 0 && targetDy <= 1) {
+                        CarpetLitematicaAiMod.LOGGER.debug("搭桥尝试失败（目标相对高度 {}）：{}；桥接错误：{}",
+                                targetDy, towerError, bridgeError);
+                    }
+                    String error = towerError;
+                    if (error == null || error.isBlank()) error = bridgeError;
                     String detail = (navReason == null || navReason.isBlank()) ? "无法到达" : navReason;
                     deferReach(rel, player, detail + "，且脚手架不可用：" + (error == null ? "未知原因" : error));
                     return;
@@ -921,6 +1105,7 @@ public final class PrinterJob {
         if (!level.setBlock(world, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
             return "服务器拒绝移除该方块";
         }
+        fluidCache.markDirtyAround(world);
         if (!drops.isEmpty()) {
             for (ItemStack drop : drops) MaterialHelper.giveOrDrop(player, drop);
         }
@@ -952,10 +1137,12 @@ public final class PrinterJob {
             BlockState now = level.getBlockState(world);
             if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
         }
+        fluidCache.markDirtyAround(world);
         if (companion != null && !level.getBlockState(companion.pos()).equals(companion.state())) {
             if (!level.setBlock(companion.pos(), companion.state(), Block.UPDATE_ALL)) {
                 return "另一半方块放置失败：" + schematic.toRelative(anchor, companion.pos());
             }
+            fluidCache.markDirtyAround(companion.pos());
         }
 
         FluidState fluidState = expected.getFluidState();
@@ -1206,7 +1393,7 @@ public final class PrinterJob {
     // ------------------------------------------------------------------
 
     private void handleNoCandidate(ServerPlayer player) {
-        BuildOrder order = PrinterSettings.buildOrder();
+        BuildOrder order = buildOrder();
         if (scaffolds.hasPlan()) {
             if (scaffolds.isTearingDown()) {
                 scaffolds.tick(level, player, navigator);
@@ -1469,7 +1656,7 @@ public final class PrinterJob {
         List<Mismatch> mismatches;
         int layerIndex;
         if (worldY == null) {
-            if (finalizing || !PrinterSettings.buildOrder().usesLayers()) {
+            if (finalizing || !buildOrder().usesLayers()) {
                 mismatches = LayerVerifier.verifyAll(level, schematic, anchor, skip, skip,
                         target -> scopedTargets.contains(target.relativePos()));
                 layerIndex = -1;
@@ -1503,7 +1690,7 @@ public final class PrinterJob {
         List<String> lines = new ArrayList<>();
         lines.add("任务 " + playerName + "： " + stateName());
         if (!playerIssue.isBlank()) lines.add("假人状态：" + playerIssue);
-        BuildOrder order = PrinterSettings.buildOrder();
+        BuildOrder order = buildOrder();
         lines.add("构建顺序：" + order.name()
                 + (order.usesLayers()
                 ? "（逐层校验" + (PrinterSettings.verifyEachLayer() ? "开启" : "关闭") + "）"
@@ -1519,6 +1706,16 @@ public final class PrinterJob {
                         + " 层（世界 Y=" + (anchor.getY() + currentLayer) + "）";
             }
             lines.add("进度：" + progressText() + "，" + layerText);
+            if (!finalizing) {
+                String speedText = hudSpeed > 0.02
+                        ? String.format(java.util.Locale.ROOT, "%.2f 方块/秒", hudSpeed)
+                        : "计算中";
+                int remaining = Math.max(0, scopedPlacementTotal - placedCount);
+                String etaText = hudSpeed > 0.05
+                        ? "约 " + ProgressEstimator.formatDuration(remaining / hudSpeed)
+                        : "--";
+                lines.add("速度：" + speedText + "，剩余：" + etaText);
+            }
             if (regionClip != null) {
                 lines.add("子区域：" + regionClip.describeLocal() + "，目标 " + scopedTotal
                         + "/" + schematic.totalBlocks());
@@ -1570,6 +1767,9 @@ public final class PrinterJob {
         lines.add("红石：" + (PrinterSettings.redstoneSafety() ? "防护开启" : "防护关闭")
                 + "，链 " + redstone.chainCount() + " 条/最长 " + redstone.longestChain()
                 + "，风险 " + redstone.riskyObservers().size());
+        if (fluidCache.size() > 0 || fluidCache.recomputes() > 0) {
+            lines.add(fluidCache.summary());
+        }
         for (String warning : redstone.warnings()) {
             lines.add("  ! " + warning);
         }

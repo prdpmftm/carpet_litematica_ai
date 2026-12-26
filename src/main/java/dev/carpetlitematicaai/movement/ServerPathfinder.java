@@ -183,13 +183,44 @@ public final class ServerPathfinder {
             // 同层
             BlockPos same = new BlockPos(nx, pos.getY(), nz);
             if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
-                result.add(new Neighbor(same, 10));
+                result.add(new Neighbor(same, 10 + hazardPenalty(level, same)));
+            } else if (pos.getY() >= minY && pos.getY() <= maxY
+                    && isHeadClearForJump(level, pos)) {
+                // 跑酷：安全跳过 1~3 格宽缺口；起跳/落点/缺口上方都必须无遮挡。
+                for (int gap = 1; gap <= 3; gap++) {
+                    int landingX = pos.getX() + dir.getStepX() * (gap + 1);
+                    int landingZ = pos.getZ() + dir.getStepZ() * (gap + 1);
+                    if (landingX < minX || landingX > maxX || landingZ < minZ || landingZ > maxZ) continue;
+                    BlockPos landing = new BlockPos(landingX, pos.getY(), landingZ);
+                    if (!isStandable(level, landing) || !isHeadClearForJump(level, landing)) continue;
+                    boolean clear = true;
+                    for (int step = 1; step <= gap; step++) {
+                        BlockPos gapFeet = new BlockPos(pos.getX() + dir.getStepX() * step,
+                                pos.getY(), pos.getZ() + dir.getStepZ() * step);
+                        if (step < gap && isStandable(level, gapFeet)) {
+                            clear = false;
+                            break;
+                        }
+                        if (!isBodySpace(level, gapFeet) || !isBodySpace(level, gapFeet.above())
+                                || !isBodySpace(level, gapFeet.above(2))) {
+                            clear = false;
+                            break;
+                        }
+                        if (isHazardBlock(level.getBlockState(gapFeet.below()))) {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if (clear) {
+                        result.add(new Neighbor(landing, 18 + gap * 8 + hazardPenalty(level, landing)));
+                    }
+                }
             }
             // 上一格：起跳前必须保证当前站位头顶正上方（pos.above(2)）无碰撞阻挡，避免原地顶头卡死
             if (pos.getY() + 1 <= maxY && isHeadClearForJump(level, pos)) {
                 BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
                 if (isStandable(level, up)) {
-                    result.add(new Neighbor(up, 16));
+                    result.add(new Neighbor(up, 16 + hazardPenalty(level, up)));
                 }
             }
             // 最多下落三格：水平迈出时头部仍在 pos.getY() + 1，落点上方直到 pos.getY() + 1 均需净空
@@ -205,7 +236,9 @@ public final class ServerPathfinder {
                         break;
                     }
                 }
-                if (clear) result.add(new Neighbor(down, 10 + drop * 6));
+                if (clear) {
+                    result.add(new Neighbor(down, 10 + drop * 6 + hazardPenalty(level, down)));
+                }
                 break;
             }
         }
@@ -225,11 +258,40 @@ public final class ServerPathfinder {
                 if (!isBodySpace(level, sideA) || !isBodySpace(level, sideA.above())
                         || !isBodySpace(level, sideB) || !isBodySpace(level, sideB.above())) continue;
                 if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, diag)) {
-                    result.add(new Neighbor(diag, 14));
+                    result.add(new Neighbor(diag, 14 + hazardPenalty(level, diag)));
                 }
             }
         }
         return result;
+    }
+
+    private static int hazardPenalty(ServerLevel level, BlockPos feet) {
+        int hazards = 0;
+        BlockPos[] nearby = {
+                feet.below(), feet.above(), feet.above(2),
+                feet.north(), feet.south(), feet.east(), feet.west()
+        };
+        for (BlockPos pos : nearby) {
+            if (level.isLoaded(pos) && isHazardBlock(level.getBlockState(pos))) hazards++;
+        }
+        return hazards * 30;
+    }
+
+    /** 两个路径节点之间是 1~3 格宽的跑酷缺口时返回缺口宽度，否则返回 0。 */
+    public static int parkourGap(BlockPos from, BlockPos to) {
+        if (from.getY() != to.getY()) return 0;
+        int dx = Math.abs(from.getX() - to.getX());
+        int dz = Math.abs(from.getZ() - to.getZ());
+        if (dx != 0 && dz != 0) return 0;
+        int distance = dx + dz;
+        if (distance < 2 || distance > 4) return 0;
+        return distance - 1;
+    }
+
+    public static boolean isHazardBlock(BlockState state) {
+        return state.is(Blocks.LAVA) || state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE)
+                || state.is(Blocks.CACTUS) || state.is(Blocks.SWEET_BERRY_BUSH)
+                || state.is(Blocks.MAGMA_BLOCK) || state.is(Blocks.POWDER_SNOW);
     }
 
     public static boolean isStandable(ServerLevel level, BlockPos feet) {

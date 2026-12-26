@@ -16,6 +16,8 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowRestock.desc": "Allow the fake player to fetch materials from the supply container.",
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowBlockEntityNbt.name": "Printer Allow Block Entity NBT",
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowBlockEntityNbt.desc": "Allow restoring signs, container contents, banners and other block entity data from the schematic.",
+  "carpet_litematica_ai.rule.fakeplayerPrinterShowHud.name": "Printer Show ActionBar HUD",
+  "carpet_litematica_ai.rule.fakeplayerPrinterShowHud.desc": "Show task state, progress, speed and ETA in the fake player's action bar.",
   "carpet_litematica_ai.rule.fakeplayerPrinterVerifyEachLayer.name": "Printer Verify Each Layer",
   "carpet_litematica_ai.rule.fakeplayerPrinterVerifyEachLayer.desc": "Verify every block state after each Y layer before advancing.",
   "carpet_litematica_ai.rule.fakeplayerPrinterRedstoneSafety.name": "Printer Redstone Safety",

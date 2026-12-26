@@ -1,5 +1,6 @@
 package dev.carpetlitematicaai.print;
 
+import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.movement.ServerNavigator;
 import dev.carpetlitematicaai.movement.ServerPathfinder;
@@ -12,7 +13,11 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -28,6 +33,7 @@ import java.util.function.Predicate;
  */
 public final class ScaffoldManager {
     public enum Phase { IDLE, TO_BASE, BUILDING, READY, TEARING_DOWN }
+    private enum Mode { TOWER, BRIDGE }
 
     public static final int MAX_TOWER_HEIGHT = 48;
     private static final int BASE_TIMEOUT = 2400;
@@ -36,6 +42,7 @@ public final class ScaffoldManager {
     private static final int TEARDOWN_TIMEOUT = 1200;
 
     private Phase phase = Phase.IDLE;
+    private Mode mode = Mode.TOWER;
     private BlockPos target;
     private BlockPos base;
     private int towerX;
@@ -54,6 +61,12 @@ public final class ScaffoldManager {
     private final ScaffoldTracker tracker = new ScaffoldTracker();
     private boolean tracked;
     private long lastGameTime;
+    private Consumer<BlockPos> blockChangeListener = pos -> {};
+    private final List<BlockPos> bridgePath = new ArrayList<>();
+    private final Set<BlockPos> bridgeNeedsSupport = new LinkedHashSet<>();
+    private final List<BlockPos> bridgeSupports = new ArrayList<>();
+    private int bridgeIndex = 0;
+    private int bridgeJumpRetries;
 
     public boolean hasPlan() {
         return phase != Phase.IDLE;
@@ -93,11 +106,17 @@ public final class ScaffoldManager {
     public int currentTopY() { return currentTopY; }
 
     public int blocksBuilt() {
+        if (mode == Mode.BRIDGE) return bridgeSupports.size();
         return currentTopY >= baseY ? currentTopY - baseY + 1 : 0;
     }
 
     public ScaffoldTracker tracker() {
         return tracker;
+    }
+
+    /** 脚手架放置/移除时通知流体缓存等监听器。 */
+    public void setBlockChangeListener(Consumer<BlockPos> listener) {
+        this.blockChangeListener = listener == null ? pos -> {} : listener;
     }
 
     public String takeError() {
@@ -123,6 +142,7 @@ public final class ScaffoldManager {
     public boolean startToward(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
                                BlockPos targetWorld, Predicate<BlockPos> forbidden) {
         if (phase != Phase.IDLE) return targetWorld.equals(target);
+        mode = Mode.TOWER;
         BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
         if (!ServerPathfinder.isStandable(level, start)) {
             error = "假人当前不在可站立的方块上，无法开始搭脚手架";
@@ -161,10 +181,132 @@ public final class ScaffoldManager {
         this.jumpRetries = 0;
         this.cooldown = 0;
         this.tracked = true;
+        this.bridgePath.clear();
+        this.bridgeNeedsSupport.clear();
+        this.bridgeSupports.clear();
+        this.bridgeIndex = 0;
         this.lastGameTime = level.getGameTime();
         this.tracker.onTowerStarted(base, target, lastGameTime);
         navigator.stop();
         return true;
+    }
+
+    /**
+     * 尝试为同层/上一层目标搭建水平脚手架桥。只在普通寻路和竖直脚手架都失败后调用。
+     * 桥面铺在假人脚下一格，假人沿桥走到交互距离内；桥块会登记到同一 ScaffoldTracker。
+     */
+    public boolean startBridgeToward(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
+                                     BlockPos targetWorld, Predicate<BlockPos> forbidden) {
+        if (phase != Phase.IDLE) return targetWorld.equals(target);
+        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        if (!ServerPathfinder.isStandable(level, start)) {
+            error = "假人当前不在可站立的方块上，无法开始搭桥";
+            return false;
+        }
+        int dy = targetWorld.getY() - start.getY();
+        if (dy < 0 || dy > 1) {
+            error = "桥接只适用于同层或上一层的目标";
+            return false;
+        }
+        if (ServerPathfinder.withinReachFromFeet(start, targetWorld, ServerPathfinder.PATH_GOAL_REACH)) {
+            error = "目标已在交互距离内";
+            return false;
+        }
+        BridgePlan plan = buildBridgePlan(level, start, targetWorld, true, forbidden);
+        if (plan == null) plan = buildBridgePlan(level, start, targetWorld, false, forbidden);
+        if (plan == null) {
+            error = "附近没有可安全搭桥的水平路径（需要脚部/头部净空，且大段悬空脚手架链最多 7 格）";
+            return false;
+        }
+        int needed = plan.supportNeeded().size();
+        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) {
+            error = "缺少脚手架（搭桥至少需要 " + needed + " 个 minecraft:scaffolding，当前 "
+                    + MaterialHelper.count(player, Items.SCAFFOLDING) + "）";
+            return false;
+        }
+        this.mode = Mode.BRIDGE;
+        this.target = targetWorld.immutable();
+        this.base = start.below().immutable();
+        this.towerX = base.getX();
+        this.towerZ = base.getZ();
+        this.baseY = base.getY();
+        this.topBlockY = -1;
+        this.currentTopY = -1;
+        this.phase = Phase.BUILDING;
+        this.error = null;
+        this.phaseTicks = 0;
+        this.cooldown = 0;
+        this.tracked = true;
+        this.bridgePath.clear();
+        this.bridgePath.addAll(plan.feetPath());
+        this.bridgeNeedsSupport.clear();
+        this.bridgeNeedsSupport.addAll(plan.supportNeeded());
+        this.bridgeSupports.clear();
+        this.bridgeIndex = 0;
+        this.bridgeJumpRetries = 0;
+        this.lastGameTime = level.getGameTime();
+        this.tracker.onTowerStarted(base, target, lastGameTime);
+        CarpetLitematicaAiMod.LOGGER.info("开始搭建脚手架桥：起点 {}，路径 {} 格，需铺 {} 格脚手架",
+                start.toShortString(), bridgePath.size() - 1, bridgeNeedsSupport.size());
+        navigator.stop();
+        return true;
+    }
+
+    private record BridgePlan(List<BlockPos> feetPath, Set<BlockPos> supportNeeded) {}
+
+    private static BridgePlan buildBridgePlan(ServerLevel level, BlockPos start, BlockPos target,
+                                               boolean xFirst, Predicate<BlockPos> forbidden) {
+        List<BlockPos> feetPath = new ArrayList<>();
+        Set<BlockPos> supports = new LinkedHashSet<>();
+        BlockPos firstWalk = start.above();
+        if (!ServerPathfinder.isBodySpace(level, firstWalk)
+                || !ServerPathfinder.isBodySpace(level, firstWalk.above())) {
+            return null;
+        }
+        if (!level.getBlockState(start).isAir() || forbidden.test(start)) return null;
+        if (ServerPathfinder.isHazardBlock(level.getBlockState(start.below()))) return null;
+        supports.add(start.immutable());
+        int scaffoldRun = 1;
+        BlockPos current = firstWalk.immutable();
+        feetPath.add(current);
+        for (int step = 0; step < 64; step++) {
+            if (ServerPathfinder.withinReachFromFeet(current, target, ServerPathfinder.PATH_GOAL_REACH)) {
+                return new BridgePlan(List.copyOf(feetPath), Set.copyOf(supports));
+            }
+            int dx = target.getX() - current.getX();
+            int dz = target.getZ() - current.getZ();
+            int stepX = 0;
+            int stepZ = 0;
+            if (xFirst) {
+                if (dx != 0) stepX = Integer.signum(dx);
+                else if (dz != 0) stepZ = Integer.signum(dz);
+            } else {
+                if (dz != 0) stepZ = Integer.signum(dz);
+                else if (dx != 0) stepX = Integer.signum(dx);
+            }
+            if (stepX == 0 && stepZ == 0) break;
+            BlockPos next = current.offset(stepX, 0, stepZ);
+            BlockPos support = next.below();
+            if (!ServerPathfinder.isBodySpace(level, next)
+                    || !ServerPathfinder.isBodySpace(level, next.above())) {
+                return null;
+            }
+            if (!ServerPathfinder.isStandable(level, next)) {
+                BlockState supportState = level.getBlockState(support);
+                if (!supportState.isAir()) return null;
+                if (forbidden.test(support)) return null;
+                if (ServerPathfinder.isHazardBlock(level.getBlockState(support.below()))) return null;
+                supports.add(support.immutable());
+                scaffoldRun++;
+                // 原版脚手架横向链最多从锚点延伸 6 格（共 7 格）；更长的桥会中途断裂。
+                if (scaffoldRun > 7) return null;
+            } else {
+                scaffoldRun = 0;
+            }
+            feetPath.add(next.immutable());
+            current = next;
+        }
+        return null;
     }
 
     /** 每 tick 推进搭/拆脚手架。只在 {@link #hasPlan()} 时调用。 */
@@ -174,9 +316,15 @@ public final class ScaffoldManager {
         phaseTicks++;
         switch (phase) {
             case TO_BASE -> tickToBase(level, player, navigator);
-            case BUILDING -> tickBuilding(level, player, navigator);
+            case BUILDING -> {
+                if (mode == Mode.BRIDGE) tickBridgeBuilding(level, player, navigator);
+                else tickBuilding(level, player, navigator);
+            }
             case READY -> { }
-            case TEARING_DOWN -> tickTeardown(level, player);
+            case TEARING_DOWN -> {
+                if (mode == Mode.BRIDGE) tickBridgeTeardown(level, player, navigator);
+                else tickTeardown(level, player);
+            }
             case IDLE -> { }
         }
     }
@@ -187,6 +335,170 @@ public final class ScaffoldManager {
         this.target = targetWorld.immutable();
         this.lastGameTime = gameTime;
         tracker.linkTarget(base, target, gameTime);
+    }
+
+    private void tickBridgeBuilding(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
+        if (phaseTicks > BASE_TIMEOUT) {
+            fail("搭桥超时");
+            return;
+        }
+        if (bridgeIndex >= bridgePath.size()) {
+            phase = Phase.READY;
+            phaseTicks = 0;
+            navigator.stop();
+            return;
+        }
+        if (!player.onGround()) return;
+        if (cooldown > 0) {
+            cooldown--;
+            return;
+        }
+        BlockPos goal = bridgePath.get(bridgeIndex);
+        BlockPos support = goal.below();
+
+        // 第一格桥面在假人脚下，需要先跳上脚手架，之后沿桥行走。
+        if (bridgeIndex == 0) {
+            if (bridgeNeedsSupport.contains(support) && !bridgeSupports.contains(support)) {
+                String error = placeBridgeSupport(level, player, goal);
+                if (error != null) {
+                    fail(error);
+                    return;
+                }
+                return;
+            }
+            if (feetCell(player).equals(goal)) {
+                bridgeIndex = 1;
+                bridgeJumpRetries = 0;
+                phaseTicks = 0;
+                if (bridgeIndex >= bridgePath.size()) {
+                    phase = Phase.READY;
+                    phaseTicks = 0;
+                    navigator.stop();
+                }
+                return;
+            }
+            if (!feetCell(player).equals(support)) {
+                fail("假人不在桥起点：" + support.toShortString());
+                return;
+            }
+            if (bridgeJumpRetries >= 3) {
+                fail("无法跳上桥面脚手架");
+                return;
+            }
+            if (!ServerPathfinder.isHeadClearForJump(level, support)) {
+                fail("桥起点缺少跳跃净空");
+                return;
+            }
+            player.jumpFromGround();
+            bridgeJumpRetries++;
+            phaseTicks = 0;
+            return;
+        }
+
+        if (feetCell(player).equals(goal)) {
+            bridgeIndex++;
+            phaseTicks = 0;
+            if (bridgeIndex >= bridgePath.size()) {
+                phase = Phase.READY;
+                phaseTicks = 0;
+                navigator.stop();
+                return;
+            }
+            goal = bridgePath.get(bridgeIndex);
+            support = goal.below();
+        }
+        if (bridgeNeedsSupport.contains(support) && !bridgeSupports.contains(support)) {
+            String error = placeBridgeSupport(level, player, goal);
+            if (error != null) fail(error);
+            return;
+        }
+        ServerNavigator.Status status = navigator.tickToCell(level, goal);
+        if (status == ServerNavigator.Status.ARRIVED) {
+            bridgeIndex++;
+            phaseTicks = 0;
+            if (bridgeIndex >= bridgePath.size()) {
+                phase = Phase.READY;
+                phaseTicks = 0;
+                navigator.stop();
+            }
+        } else if (status == ServerNavigator.Status.NO_PATH) {
+            CarpetLitematicaAiMod.LOGGER.info("脚手架桥前进失败：目标格 {}（第 {}/{} 格），当前位置 {}，原因：{}",
+                    goal.toShortString(), bridgeIndex, bridgePath.size() - 1,
+                    feetCell(player).toShortString(), navigator.lastFailureReason());
+            fail("无法沿脚手架桥前进");
+        }
+    }
+
+    private String placeBridgeSupport(ServerLevel level, ServerPlayer player, BlockPos goal) {
+        BlockPos support = goal.below();
+        if (!level.getBlockState(support).isAir()) {
+            return "桥面位置被占用：" + support.toShortString();
+        }
+        if (!hasScaffold(player)) return "缺少脚手架（minecraft:scaffolding）";
+        if (!level.setBlock(support, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL)) {
+            return "服务器拒绝放置桥面脚手架：" + support.toShortString();
+        }
+        blockChangeListener.accept(support);
+        if (!player.isCreative() && !MaterialHelper.consumeOne(player, Items.SCAFFOLDING)) {
+            level.setBlock(support, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+            blockChangeListener.accept(support);
+            return "扣除脚手架材料失败";
+        }
+        bridgeSupports.add(support.immutable());
+        tracker.onScaffoldPlaced(base, support, lastGameTime);
+        CarpetLitematicaAiMod.LOGGER.debug("脚手架桥铺设 {}（目标格 {}，第 {}/{} 格）",
+                support.toShortString(), goal.toShortString(), bridgeIndex, bridgePath.size() - 1);
+        cooldown = 2;
+        return null;
+    }
+
+    private void tickBridgeTeardown(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
+        if (bridgeSupports.isEmpty()) {
+            finishTeardown();
+            return;
+        }
+        if (bridgePath.isEmpty()) {
+            finishTeardown();
+            return;
+        }
+        if (phaseTicks > TEARDOWN_TIMEOUT) {
+            forceBridgeCleanup(level, player, bridgePath.get(0));
+            finishTeardown();
+            return;
+        }
+        if (!player.onGround()) return;
+        BlockPos home = bridgePath.get(0);
+        if (!feetCell(player).equals(home)) {
+            if (!PrinterSettings.allowMove()) {
+                player.teleportTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5);
+            } else {
+                ServerNavigator.Status status = navigator.tickToCell(level, home);
+                if (status == ServerNavigator.Status.NO_PATH) {
+                    navigator.stop();
+                    player.teleportTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5);
+                } else {
+                    return;
+                }
+            }
+        }
+        if (cooldown > 0) {
+            cooldown--;
+            return;
+        }
+        BlockPos pos = bridgeSupports.remove(bridgeSupports.size() - 1);
+        BlockState state = level.getBlockState(pos);
+        if (state.is(Blocks.SCAFFOLDING)) {
+            if (!level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
+                fail("服务器拒绝移除桥面脚手架：" + pos.toShortString());
+                return;
+            }
+            blockChangeListener.accept(pos);
+            tracker.onScaffoldRemoved(base, pos, level.getGameTime());
+            if (!player.isCreative()) MaterialHelper.giveOrDrop(player, new ItemStack(Items.SCAFFOLDING));
+        }
+        phaseTicks = 0;
+        cooldown = 2;
+        if (bridgeSupports.isEmpty()) finishTeardown();
     }
 
     private void tickToBase(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
@@ -305,10 +617,12 @@ public final class ScaffoldManager {
             fail("服务器拒绝放置脚手架：" + current.toShortString());
             return;
         }
+        blockChangeListener.accept(current);
         if (!player.isCreative()) {
             // 前面已检查数量，正常不会失败
             if (!MaterialHelper.consumeOne(player, Items.SCAFFOLDING)) {
                 level.setBlock(current, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+                blockChangeListener.accept(current);
                 fail("扣除脚手架材料失败");
                 return;
             }
@@ -375,6 +689,7 @@ public final class ScaffoldManager {
             finishTeardown();
             return;
         }
+        blockChangeListener.accept(pos);
         tracker.onScaffoldRemoved(base, pos, level.getGameTime());
         if (!player.isCreative()) {
             ItemStack stack = new ItemStack(Items.SCAFFOLDING);
@@ -385,6 +700,7 @@ public final class ScaffoldManager {
             } else {
                 // 极端情况：放在背包里的空间在两步之间消失。把脚手架放回原位，等下一 tick
                 level.setBlock(pos, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL);
+                blockChangeListener.accept(pos);
                 return;
             }
         }
@@ -400,17 +716,26 @@ public final class ScaffoldManager {
             tracked = false;
         }
         phase = Phase.IDLE;
+        mode = Mode.TOWER;
         jumpIssued = false;
         awaitingLanding = false;
         jumpRetries = 0;
         phaseTicks = 0;
         cooldown = 0;
+        bridgePath.clear();
+        bridgeNeedsSupport.clear();
+        bridgeSupports.clear();
+        bridgeIndex = 0;
+    }
+
+    private boolean hasScaffoldBlocks() {
+        return mode == Mode.BRIDGE ? !bridgeSupports.isEmpty() : currentTopY >= baseY;
     }
 
     /** 外部要求拆除（例如目标已由别人完成、权限关闭等）。 */
     public void requestTeardown() {
         if (phase == Phase.IDLE) return;
-        if (currentTopY >= baseY) {
+        if (hasScaffoldBlocks()) {
             phase = Phase.TEARING_DOWN;
             phaseTicks = 0;
             cooldown = 0;
@@ -421,7 +746,7 @@ public final class ScaffoldManager {
 
     private void fail(String message) {
         error = message;
-        if (currentTopY >= baseY) {
+        if (hasScaffoldBlocks()) {
             phase = Phase.TEARING_DOWN;
             phaseTicks = 0;
             cooldown = 0;
@@ -433,6 +758,13 @@ public final class ScaffoldManager {
     /** 任务被强制停止时立即清掉所有临时脚手架（尽量回收物品）。 */
     public void forceCleanup(ServerLevel level, ServerPlayer player) {
         lastGameTime = level.getGameTime();
+        if (mode == Mode.BRIDGE) {
+            BlockPos home = bridgePath.isEmpty() ? null : bridgePath.get(0);
+            forceBridgeCleanup(level, player, home);
+            error = null;
+            finishTeardown();
+            return;
+        }
         boolean standingOnTower = false;
         if (player != null && currentTopY >= baseY) {
             BlockPos feet = feetCell(player);
@@ -445,6 +777,7 @@ public final class ScaffoldManager {
                 BlockState state = level.getBlockState(pos);
                 if (state.is(Blocks.SCAFFOLDING)) {
                     level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+                    blockChangeListener.accept(pos);
                     tracker.onScaffoldRemoved(base, pos, level.getGameTime());
                     if (player != null && !player.isCreative()) {
                         MaterialHelper.giveOrDrop(player, new ItemStack(Items.SCAFFOLDING));
@@ -471,6 +804,25 @@ public final class ScaffoldManager {
         finishTeardown();
     }
 
+    private void forceBridgeCleanup(ServerLevel level, ServerPlayer player, BlockPos home) {
+        boolean standingOnBridge = player != null && bridgePath.contains(feetCell(player));
+        for (int i = bridgeSupports.size() - 1; i >= 0; i--) {
+            BlockPos pos = bridgeSupports.get(i);
+            if (!level.getBlockState(pos).is(Blocks.SCAFFOLDING)) continue;
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+            blockChangeListener.accept(pos);
+            tracker.onScaffoldRemoved(base, pos, level.getGameTime());
+            if (player != null && !player.isCreative()) {
+                MaterialHelper.giveOrDrop(player, new ItemStack(Items.SCAFFOLDING));
+            }
+        }
+        bridgeSupports.clear();
+        if (standingOnBridge && player != null && home != null) {
+            BlockPos ground = home.below();
+            player.teleportTo(ground.getX() + 0.5, ground.getY(), ground.getZ() + 0.5);
+        }
+    }
+
     private BlockPos baseAt(int y) {
         return new BlockPos(towerX, y, towerZ);
     }
@@ -485,6 +837,12 @@ public final class ScaffoldManager {
 
     /** 当前脚手架是否占据了这个世界坐标。 */
     public boolean occupies(BlockPos pos) {
+        if (mode == Mode.BRIDGE) {
+            for (BlockPos support : bridgeSupports) {
+                if (support.equals(pos)) return true;
+            }
+            return false;
+        }
         return phase != Phase.IDLE && currentTopY >= baseY
                 && pos.getX() == towerX && pos.getZ() == towerZ
                 && pos.getY() >= baseY && pos.getY() <= currentTopY;

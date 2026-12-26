@@ -16,6 +16,8 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowRestock.desc": "允许假人前往补给容器补充材料。",
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowBlockEntityNbt.name": "允许还原方块实体数据",
   "carpet_litematica_ai.rule.fakeplayerPrinterAllowBlockEntityNbt.desc": "允许把投影中的告示牌、容器物品、旗帜等方块实体数据写入对应方块。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterShowHud.name": "显示任务 ActionBar HUD",
+  "carpet_litematica_ai.rule.fakeplayerPrinterShowHud.desc": "在假人的 ActionBar 显示状态、进度、速度和剩余时间。",
   "carpet_litematica_ai.rule.fakeplayerPrinterVerifyEachLayer.name": "逐层校验",
   "carpet_litematica_ai.rule.fakeplayerPrinterVerifyEachLayer.desc": "每完成一层 Y 后校验所有方块 ID 与 BlockState 属性，通过后才进入下一层。",
   "carpet_litematica_ai.rule.fakeplayerPrinterRedstoneSafety.name": "红石防误触",

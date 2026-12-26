@@ -74,6 +74,10 @@ public final class SupplyPointManager {
         return !points(playerName).isEmpty();
     }
 
+    public static void clear(String playerName) {
+        POINTS.remove(playerName);
+    }
+
     public static BlockPos primary(String playerName) {
         List<SupplyPoint> points = points(playerName);
         return points.isEmpty() ? null : points.get(0).pos();
@@ -146,6 +150,15 @@ public final class SupplyPointManager {
             }
         }
         return best;
+    }
+
+    /** 预览用：所有补给点周围容器与潜影盒内的库存合计。 */
+    public static int totalStock(ServerLevel level, String playerName, Item item) {
+        int total = 0;
+        for (SupplyPoint point : points(playerName)) {
+            total += scan(level, point, item).total();
+        }
+        return total;
     }
 
     public static Stock scan(ServerLevel level, SupplyPoint point, Item item) {
