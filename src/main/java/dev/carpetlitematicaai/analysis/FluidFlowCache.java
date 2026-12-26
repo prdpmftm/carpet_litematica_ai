@@ -8,6 +8,7 @@ import net.minecraft.world.level.material.Fluid;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * 每次打印任务使用的流体模拟缓存。
@@ -39,13 +40,20 @@ public final class FluidFlowCache {
 
     public FluidSimulator.Result get(ServerLevel level, BlockState sourceState, BlockPos source,
                                      LitematicSchematic schematic, BlockPos anchor) {
+        return get(level, sourceState, source, schematic, anchor, pos -> true);
+    }
+
+    public FluidSimulator.Result get(ServerLevel level, BlockState sourceState, BlockPos source,
+                                     LitematicSchematic schematic, BlockPos anchor,
+                                     Predicate<BlockPos> targetScope) {
         Fluid fluid = sourceState.getFluidState().getType();
         Entry existing = entries.get(source);
         if (existing != null && !existing.dirty && existing.fluid == fluid) {
             hits++;
             return existing.result;
         }
-        FluidSimulator.Result result = FluidSimulator.simulate(level, sourceState, source, schematic, anchor);
+        FluidSimulator.Result result = FluidSimulator.simulate(level, sourceState, source, schematic, anchor,
+                targetScope);
         entries.put(source.immutable(), new Entry(fluid, result, false));
         recomputes++;
         return result;

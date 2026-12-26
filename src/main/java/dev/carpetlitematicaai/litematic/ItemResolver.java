@@ -68,7 +68,7 @@ public final class ItemResolver {
      */
     public static Item resolvePrimary(BlockState state) {
         FluidState fluid = state.getFluidState();
-        if (!fluid.isEmpty()) {
+        if (!fluid.isEmpty() && FluidTargets.isLiquidBlock(state)) {
             if (!fluid.isSource()) return null; // 流动流体由源流体自动扩散，不单独消耗
             Item bucket = fluid.getType().getBucket();
             return bucket == Items.AIR ? null : bucket;
@@ -118,6 +118,10 @@ public final class ItemResolver {
      */
     public static Item resolveExtra(BlockState state) {
         String id = blockId(state.getBlock());
+        if (FluidTargets.isWaterloggedTarget(state)) {
+            Item bucket = state.getFluidState().getType().getBucket();
+            if (bucket != Items.AIR) return bucket;
+        }
         if (state.getFluidState().isEmpty()) {
             switch (id) {
                 case "minecraft:water_cauldron" -> { return Items.WATER_BUCKET; }
@@ -138,10 +142,12 @@ public final class ItemResolver {
     /** 该方块是否需要用桶在放置后归还空桶。 */
     public static boolean returnsEmptyBucket(BlockState state) {
         String id = blockId(state.getBlock());
-        if (!state.getFluidState().isEmpty() && state.getFluidState().isSource()) {
+        if (FluidTargets.isLiquidBlock(state)
+                && !state.getFluidState().isEmpty() && state.getFluidState().isSource()) {
             return state.getFluidState().getType() == net.minecraft.world.level.material.Fluids.WATER
                     || state.getFluidState().getType() == net.minecraft.world.level.material.Fluids.LAVA;
         }
+        if (FluidTargets.isWaterloggedTarget(state)) return true;
         return id.equals("minecraft:water_cauldron") || id.equals("minecraft:lava_cauldron")
                 || id.equals("minecraft:powder_snow_cauldron");
     }
@@ -149,7 +155,7 @@ public final class ItemResolver {
     public static String unplaceableReason(BlockState state) {
         String id = blockId(state.getBlock());
         if (UNSET.equals(BLOCK_TO_ITEM.get(id))) return "该方块是瞬时/生成状态，生存物品无法直接还原";
-        if (state.getFluidState().isEmpty() && resolvePrimary(state) == null) return "找不到对应的生存物品";
+        if (!FluidTargets.isLiquidBlock(state) && resolvePrimary(state) == null) return "找不到对应的生存物品";
         if (state.getFluidState().isEmpty() && state.getBlock() == Blocks.AIR) return "空气无需打印";
         return null;
     }

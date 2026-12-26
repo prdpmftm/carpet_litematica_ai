@@ -312,6 +312,12 @@ public final class ScaffoldManager {
     /** 每 tick 推进搭/拆脚手架。只在 {@link #hasPlan()} 时调用。 */
     public void tick(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (phase == Phase.IDLE) return;
+        if (navigator != null
+                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired())
+                && phase != Phase.READY) {
+            // 下降是当前脚手架柱的正当用途，拆/搭动作让位给 Navigator。
+            return;
+        }
         lastGameTime = level.getGameTime();
         phaseTicks++;
         switch (phase) {
@@ -483,6 +489,17 @@ public final class ScaffoldManager {
         }
         if (cooldown > 0) {
             cooldown--;
+            return;
+        }
+        BlockPos pending = bridgeSupports.get(bridgeSupports.size() - 1);
+        if (!tracker.isActiveBlock(pending)) {
+            bridgeSupports.remove(bridgeSupports.size() - 1);
+            phaseTicks = 0;
+            if (bridgeSupports.isEmpty()) finishTeardown();
+            return;
+        }
+        if (PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pending, player)
+                || PlayerOccupancy.otherPlayerInBlock(level, pending, player, true)) {
             return;
         }
         BlockPos pos = bridgeSupports.remove(bridgeSupports.size() - 1);
@@ -662,6 +679,21 @@ public final class ScaffoldManager {
             if (currentTopY < baseY) finishTeardown();
             return;
         }
+        if (!tracker.isActiveBlock(pos)) {
+            // 这里已经变成投影自带/外部脚手架，不能当作本任务临时脚手架回收。
+            currentTopY--;
+            phaseTicks = 0;
+            if (currentTopY < baseY) finishTeardown();
+            return;
+        }
+        if (PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pos, player)
+                || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
+            if (phaseTicks > TEARDOWN_TIMEOUT) {
+                error = "其他玩家占用脚手架柱，暂缓拆除";
+                finishTeardown();
+            }
+            return;
+        }
 
         boolean nearHopper = PrinterSettings.hopperSafeScaffold() && HopperSafety.nearHopperForScaffold(level, pos);
         if (nearHopper) {
@@ -776,6 +808,11 @@ public final class ScaffoldManager {
                 BlockPos pos = baseAt(y);
                 BlockState state = level.getBlockState(pos);
                 if (state.is(Blocks.SCAFFOLDING)) {
+                    if (!tracker.isActiveBlock(pos)
+                            || PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pos, player)
+                            || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
+                        continue;
+                    }
                     level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
                     blockChangeListener.accept(pos);
                     tracker.onScaffoldRemoved(base, pos, level.getGameTime());
@@ -809,6 +846,11 @@ public final class ScaffoldManager {
         for (int i = bridgeSupports.size() - 1; i >= 0; i--) {
             BlockPos pos = bridgeSupports.get(i);
             if (!level.getBlockState(pos).is(Blocks.SCAFFOLDING)) continue;
+            if (!tracker.isActiveBlock(pos)
+                    || PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pos, player)
+                    || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
+                continue;
+            }
             level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
             blockChangeListener.accept(pos);
             tracker.onScaffoldRemoved(base, pos, level.getGameTime());

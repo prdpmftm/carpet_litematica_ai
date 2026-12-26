@@ -115,6 +115,13 @@ public final class ScaffoldTracker {
         return result;
     }
 
+    public boolean isActiveBlock(BlockPos pos) {
+        for (TowerRecord record : activeTowers.values()) {
+            if (record.blocks.contains(pos)) return true;
+        }
+        return false;
+    }
+
     public int servedTargetCount(BlockPos base) {
         TowerRecord record = activeTowers.get(base);
         return record == null ? 0 : record.servedTargets.size();

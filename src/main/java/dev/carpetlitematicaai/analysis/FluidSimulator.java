@@ -1,6 +1,7 @@
 package dev.carpetlitematicaai.analysis;
 
 import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.FluidTargets;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import net.minecraft.core.BlockPos;
@@ -21,6 +22,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 轻量化的原版流体扩散预测器。
@@ -39,7 +41,8 @@ public final class FluidSimulator {
     private static final int MAX_FLOW_CELLS = 20_000;
 
     public record Result(boolean safe, Set<BlockPos> flow, Map<BlockPos, String> hazards,
-                         int spillCells, int blockerCells, int fragileCells) {
+                         int spillCells, int blockerCells, int fragileCells,
+                         Set<BlockPos> blockerPositions, Set<BlockPos> waterPlantPositions) {
         public String summary() {
             if (safe) {
                 return "安全（模拟 " + flow.size() + " 格" + (spillCells > 0 ? "，其中计划外扩散 " + spillCells + " 格" : "") + "）";
@@ -53,10 +56,16 @@ public final class FluidSimulator {
 
     public static Result simulate(ServerLevel level, BlockState sourceState, BlockPos source,
                                   LitematicSchematic schematic, BlockPos anchor) {
+        return simulate(level, sourceState, source, schematic, anchor, pos -> true);
+    }
+
+    public static Result simulate(ServerLevel level, BlockState sourceState, BlockPos source,
+                                  LitematicSchematic schematic, BlockPos anchor,
+                                  Predicate<BlockPos> targetScope) {
         FluidState sourceFluidState = sourceState.getFluidState();
         Fluid fluid = sourceFluidState.getType();
         if (sourceFluidState.isEmpty()) {
-            return new Result(true, Set.of(), Map.of(), 0, 0, 0);
+            return new Result(true, Set.of(), Map.of(), 0, 0, 0, Set.of(), Set.of());
         }
         int maxSpread = fluid == Fluids.LAVA && level.dimension() != Level.NETHER ? 3 : 7;
 
@@ -68,6 +77,8 @@ public final class FluidSimulator {
         int[] blockers = {0};
         int[] fragiles = {0};
         int[] visited = {0};
+        Set<BlockPos> blockerPositions = new HashSet<>();
+        Set<BlockPos> waterPlantPositions = new HashSet<>();
         Cell start = new Cell(source, 0, false, true);
         strength.put(source, 0);
         queue.add(start);
@@ -83,7 +94,8 @@ public final class FluidSimulator {
             BlockPos below = cell.pos.below();
             boolean belowOpen = isOpen(level, below, fluid);
             if (belowOpen) {
-                if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles)) {
+                if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
+                        blockerPositions, waterPlantPositions, targetScope)) {
                     enqueue(below, 0, true, strength, queue);
                 }
                 // 实测 1.21.11：源方块即使下方悬空也会向四周流一格，所以源继续做水平展开；
@@ -94,14 +106,16 @@ public final class FluidSimulator {
             if (cell.horizontal >= maxSpread) continue;
             for (net.minecraft.core.Direction direction : net.minecraft.core.Direction.Plane.HORIZONTAL) {
                 BlockPos next = cell.pos.relative(direction);
-                if (!canEnter(level, next, fluid, schematic, anchor, hazards, spill, blockers, fragiles)) continue;
+                if (!canEnter(level, next, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
+                        blockerPositions, waterPlantPositions, targetScope)) continue;
                 int nextHorizontal = cell.falling ? 1 : cell.horizontal + 1;
                 if (nextHorizontal > maxSpread) continue;
                 enqueue(next, nextHorizontal, false, strength, queue);
             }
         }
 
-        return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0]);
+        return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0],
+                Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions));
     }
 
     private static void enqueue(BlockPos pos, int horizontal, boolean falling, Map<BlockPos, Integer> strength,
@@ -118,29 +132,39 @@ public final class FluidSimulator {
      * 某格当前是否能被这种流体占据（用于“往下流”判断）。已存在的同类流体不算“空洞”，
      * 所以上面的水会继续水平铺开而不会再往下灌。
      */
+    private static boolean sameFluid(Fluid fluid, FluidState state) {
+        return state.getType().isSame(fluid);
+    }
+
     private static boolean isOpen(ServerLevel level, BlockPos pos, Fluid fluid) {
         BlockState state = level.getBlockState(pos);
-        if (state.getFluidState().getType() == fluid) return false;
+        if (sameFluid(fluid, state.getFluidState())) return false;
         if (state.isAir() || state.canBeReplaced(fluid)) return true;
         return isFragile(state);
     }
 
     private static boolean canEnter(ServerLevel level, BlockPos pos, Fluid fluid, LitematicSchematic schematic,
                                     BlockPos anchor, Map<BlockPos, String> hazards, int[] spill, int[] blockers,
-                                    int[] fragiles) {
+                                    int[] fragiles, Set<BlockPos> blockerPositions,
+                                    Set<BlockPos> waterPlantPositions, Predicate<BlockPos> targetScope) {
         if (!level.isLoaded(pos)) {
             hazards.putIfAbsent(pos, "区块未加载，无法确认流体是否会扩散到这里");
             return false;
         }
         BlockState current = level.getBlockState(pos);
         FluidState currentFluid = current.getFluidState();
+        // 含水固体是围挡，不是可以继续流动的液格。
+        if (FluidTargets.isWaterloggedTarget(current)) return false;
 
         boolean currentPassable = current.isAir() || current.canBeReplaced(fluid)
-                || (currentFluid.getType() == fluid);
+                || sameFluid(fluid, currentFluid);
         boolean currentFragile = isFragile(current);
         if (!currentPassable && !currentFragile) return false;
 
         BlockTarget planned = plannedAt(schematic, anchor, pos);
+        if (planned != null && !targetScope.test(planned.relativePos())) {
+            planned = null;
+        }
         if (planned == null) {
             spill[0]++;
             if (currentFragile) {
@@ -153,12 +177,18 @@ public final class FluidSimulator {
             fragiles[0]++;
             hazards.putIfAbsent(pos, "会冲毁当前已有的易碎方块 " + ItemResolver.blockId(current.getBlock()));
         }
+        if (planned.state() != null && FluidTargets.isWaterDependentPlant(planned.state())) {
+            // 先放水、后种植物：植物格按水流可通过处理，不能被当成围挡或易碎设施。
+            waterPlantPositions.add(pos.immutable());
+            return true;
+        }
         if (planned.fluid()) {
             // 计划中的源/流动流体是允许流体到来的
             return true;
         }
         if (planned.state() == null) {
             blockers[0]++;
+            blockerPositions.add(pos.immutable());
             hazards.putIfAbsent(pos, "计划中的方块 " + planned.blockId() + " 无法识别，不能安全判断围堵");
             return true;
         }
@@ -168,6 +198,7 @@ public final class FluidSimulator {
         }
         // 计划里这里是固体/水logged 方块，但当前还没就位（或已被破坏）：需要先补围堵
         blockers[0]++;
+        blockerPositions.add(pos.immutable());
         hazards.putIfAbsent(pos, "围堵方块 " + planned.blockId() + " 尚未就位");
         return true;
     }
@@ -193,8 +224,7 @@ public final class FluidSimulator {
                  "minecraft:lever", "minecraft:tripwire", "minecraft:tripwire_hook",
                  "minecraft:fire", "minecraft:soul_fire", "minecraft:sugar_cane",
                  "minecraft:bamboo_sapling", "minecraft:nether_wart", "minecraft:cocoa",
-                 "minecraft:sweet_berry_bush", "minecraft:lily_pad", "minecraft:kelp",
-                 "minecraft:kelp_plant", "minecraft:seagrass", "minecraft:tall_seagrass",
+                 "minecraft:sweet_berry_bush", "minecraft:lily_pad",
                  "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots",
                  "minecraft:pumpkin_stem", "minecraft:melon_stem", "minecraft:attached_pumpkin_stem",
                  "minecraft:attached_melon_stem", "minecraft:torchflower_crop", "minecraft:pitcher_crop",

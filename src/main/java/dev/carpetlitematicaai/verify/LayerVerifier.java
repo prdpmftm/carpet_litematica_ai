@@ -3,6 +3,7 @@ package dev.carpetlitematicaai.verify;
 import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.FluidTargets;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.litematic.RailSupport;
@@ -112,7 +113,7 @@ public final class LayerVerifier {
         if (target.fluidFlow()) {
             FluidState actualFluid = actual.getFluidState();
             if (actualFluid.isEmpty()
-                    || actualFluid.getType() != expected.getFluidState().getType()) {
+                    || !FluidTargets.sameFluid(actualFluid, expected.getFluidState())) {
                 return new Mismatch(rel, Mismatch.Kind.SOFT,
                         "等待源流体扩散：需要 " + target.blockId() + "，当前为 " + describe(actual));
             }
@@ -167,6 +168,8 @@ public final class LayerVerifier {
 
     private static boolean isSoftProperty(BlockState state, String name) {
         if (RailSupport.isRail(state) && "shape".equals(name)) return false;
+        // 投影明确要求含水的方块：干放状态不是“动态 SOFT”，必须执行水化步骤。
+        if ("waterlogged".equals(name) && FluidTargets.isWaterloggedTarget(state)) return false;
         if ("attached".equals(name)
                 && (state.getBlock() instanceof CeilingHangingSignBlock
                 || state.getBlock() instanceof WallHangingSignBlock)) {

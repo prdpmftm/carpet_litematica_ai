@@ -209,8 +209,9 @@ public final class LitematicParser {
 
     private static BlockTarget createTarget(BlockState state, CompoundTag blockEntityData) {
         String id = ItemResolver.blockId(state.getBlock());
-        boolean source = !state.getFluidState().isEmpty() && state.getFluidState().isSource();
-        boolean flow = !state.getFluidState().isEmpty() && !state.getFluidState().isSource();
+        boolean liquid = FluidTargets.isLiquidBlock(state);
+        boolean source = liquid && !state.getFluidState().isEmpty() && state.getFluidState().isSource();
+        boolean flow = liquid && !state.getFluidState().isEmpty() && !state.getFluidState().isSource();
         Item primary = null;
         Item extra = null;
         String reason = null;
@@ -322,7 +323,7 @@ public final class LitematicParser {
         }
         int endOffset = 64 - startBitOffset;
         return (int) (((longArray[startArrayIndex] >>> startBitOffset)
-                | (longArray[endArrayIndex] << (bitsPerEntry - endOffset))) & mask);
+                | (longArray[endArrayIndex] << endOffset)) & mask);
     }
 
     private static String stripExtension(String fileName) {

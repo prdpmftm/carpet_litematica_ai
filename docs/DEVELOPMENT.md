@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.7-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.7-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.8-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.8-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。
@@ -144,6 +144,11 @@ src/main/java/dev/carpetlitematicaai/
   - 规划中是流体源/流动流体 → 允许流入。
 - 易碎判定包括红石线、火把/墙火把/红石火把、中继器、比较器、按钮、压力板、拉杆、铁轨、绊线、绊线钩、作物、花、树苗、甘蔗、仙人掌类植物、藤蔓类、花盆等。
 - 只有 fluidSource 目标走模拟和延后；`fluidFlow` 目标不直接放置，等待源扩散，校验时只要求同种流体。
+- 只有真正的液体方块（`LiquidBlock`）登记为 `fluidSource`/`fluidFlow`；含水楼梯、栅栏等含水方块以及海带、海草等水生植物是普通方块目标。`FluidTargets` 提供液体/含水/植物分类和源水-流动水同族判断；`ItemResolver` 对含水方块使用“主方块 + 附加桶”，对植物使用方块物品。
+- `WaterloggedPlacement` 把含水方块分为 `DRY`（先干放）和 `WATERLOG`（只改 `waterlogged=true`）两步；水化不破坏/重放方块实体数据、不重复扣主材料，并归还空桶。
+- 模拟中当前世界已经是水或流动水时按同一流体族放行；已存在的含水固体视为围挡，不作为流动通道；计划中的水生植物允许水流通过。结果额外记录缺失围挡位置和需水植物位置，供放水顺序判断。
+- `PrinterJob.blockLayerForCurrentFluid` 在当前层收尾时读取当前/下层（最后一层读取全部）水源模拟，区分“缺本层/下层围挡”和“只依赖上层”。已具备条件的水源、待水化的含水方块、等待本层或已建层水流的水生植物会阻止推进/封顶；依赖更高层的水源允许留待下一层。
+- `FluidFlowCache` 的 `get` 支持投影选区限制；缓存按源位置与流体种类保存，区块/世界变化继续按原范围失效。
 - 有风险 → 目标进入 SOFT 等待，其它方块继续；随着围堵/易碎元件就位，下轮模拟自动放行。
 - 模拟最多 20,000 格；超出则保守延后。
 
@@ -198,6 +203,13 @@ src/main/java/dev/carpetlitematicaai/
 
 大型高层结构可能需要为不同目标反复搭拆多座塔；这是为了安全（不保留不明来源的脚手架）而做的性能取舍。
 
+### 10.1 脚手架柱下降
+
+- `ServerPathfinder.neighbors` 增加柱内直上/直下节点：`isScaffoldingStand` 识别柱顶和柱内站位，`isScaffoldingColumnNode` 允许柱内节点站立；垂直代价 4，不叠加普通脚手架的高额支撑代价，确保下降比绕路、新搭脚手架和 3 格危险跳落便宜。
+- `findPath` / `findPathExcluding` 先搜索非脚手架目标站位；只有找不到时才回退到脚手架站位。这样目标层有平台时不会停在柱中。
+- `ServerNavigator` 新增下降状态：先在柱中心附近对齐，再 `setSneaking(true)` 下降；到达路径中最后一段脚手架节点的 Y 后松开潜行，切到出口索引并水平走出；`isArrived`、`tickTowards`、`tickToCell` 在下降或尚未离开柱体时都不判定到达。
+- `PrinterJob` 在下降/待离开阶段不会用 `navigator.withinInteractReach` 抢占放置；`ScaffoldManager` 与 `requestScaffoldTeardown` 在这两个阶段暂停该柱的拆/搭/回收。
+
 ---
 
 ## 11. 补给与材料
@@ -215,9 +227,11 @@ src/main/java/dev/carpetlitematicaai/
 - `ServerPathfinder` 是一个**服务端体素 A***：
   - 目标谓词可以是“走到任意能以 4.2 格够到目标方块的格子”“走到精确的脚手架基座”“找到有空气柱的脚手架基座”。
   - 支持上一格（跳跃）、最多下落 3 格、对角移动（不切角）、危险支撑规避（岩浆块/仙人掌/甜浆果）、节点上限 9000。
+  - 新增脚手架柱内直上/直下节点；柱内节点由 `isScaffoldingColumnNode` 允许站立。下降代价 4 低于绕路、新搭脚手架和 3 格跳落；有非脚手架目标站位时优先，只有找不到时才回退到脚手架站位。
 - `ServerNavigator` 使用 `carpet.helpers.EntityPlayerActionPack`：
   - `lookAt` 下一节点、`setForward(1)`、`setSprinting(true)`；
   - 需要上一格时调用 `player.jumpFromGround()`；
+  - 脚手架柱下降先对齐柱中心，再 `setSneaking(true)` 下降；到目标层后松开潜行、切出口节点、水平走到平台；下降与待离开阶段禁止判定到达。
   - 卡住 70 tick 重新寻路；失败路径冷却 20 tick。
   - 物理、重力、碰撞和跳跃完全由服务端 `ServerPlayer.tick()` 驱动，不需要客户端连接或客户端 Baritone。
 - 假人到达不了、又无法搭脚手架时，目标进入 HARD 等待；把假人挪近/开启脚手架后可继续。
@@ -338,7 +352,7 @@ src/main/java/dev/carpetlitematicaai/
 
 ### 16.4 测试辅助文件
 
-- `scripts/make_test_schematics.py`：生成 12 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥）。
+- `scripts/make_test_schematics.py`：生成 16 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥、铁轨、告示牌、当层放水、放水顺序/含水/水生植物）。
 - `scripts/rcon.py`：测试服用的极简 RCON 客户端。
 - `examples/schematics/`：生成好的测试投影。
 
@@ -437,6 +451,27 @@ tp Builder 360 64 1
 - 0.0.7 改变了 0.0.5/0.0.6 的记录行为：达到延后重试上限的目标不再立即结束为 `BLOCKED`，而是停在当前层显示“当前层阻塞”并继续周期重试（约 200 tick）；清障后可自动恢复。`BLOCKED` 现在主要用于最终全量校验仍无法通过的情况。
 - 本轮未实现自动攀爬梯子的服务端动作；建筑内的地板、楼梯、下半砖/台阶和建筑表面可作为优先站位，梯子较多的场景仍可能需要脚手架或手动引导。
 - 状态输出新增“当前层阻塞”与“铁轨形状复查”统计；阻塞广播包含世界坐标，日志中的延后记录仍使用投影局部坐标。
+
+### 16.8 0.0.8-beta 含水/水生植物与脚手架柱下降回归
+
+环境同 16.5。本轮在 `0.0.7-beta` 基础上修改并实测：
+
+| 测试 | 设置 | 结果 |
+|---|---|---|
+| 放水顺序 / 含水 / 植物 | `test_fluid_order`，创造，`allowFluid=true` | 79/79 完成，HARD=0、SOFT=0；共放置 81（两个水化步骤）、破坏 49 个原地面草方块；内部固体与含水方块先干放，水源在围挡合拢后放置，楼梯/栅栏随后为 `waterlogged=true`，海带/海草在地面已有水后才出现 |
+| 无桶两阶段 | `test_fluid_order`，生存，预铺地面，只给方块与楼梯/栅栏/海带/海草材料，不给水桶 | 楼梯/栅栏保持 `waterlogged=false`；任务停在“本层含水方块 902,-60,102 等待水化”，不提前封顶、不拆重放；补 3 个水桶后完成，消耗 3 桶并归还 3 个空桶 |
+| 当层放水 | `test_fluid_layer`，创造，`allowFluid=true` | 47/47 完成；第 1/3 层围挡合拢后水源在当层放下，之后才推进到上层平台；HARD=0、SOFT=0 |
+| 流体权限关闭 | `test_water_defer`，`allowFluid=false` | 水源保持未放置，最终报告 1 个 HARD（水源），不误报完成 |
+| 脚手架柱下降 | 预建 5×5 中间平台（地板 y=-54，平台面 y=-53）与 10 格脚手架柱（y=-53..-44），`test_tower` 目标在 `(1100,-51,102)`，假人从柱顶 `(1102,-43,102)` 出发，关闭新建脚手架 | 路径走完整柱体；假人最终脚部 y=-53 位于中间平台并完成目标；脚手架柱 y=-53/-50/-44 均保留，未被误拆；下降中未提前放置 |
+| 脚手架柱目标优先级 | 同上 | 目标层有非脚手架平台时，寻路不把柱内/柱顶脚手架站位当作目标；下降终点为 y=-53 的出口平台节点，而不是柱中 |
+| 多假人占用 | `Guard` 站在水源目标格 `(1202,-60,102)`，其余用 `test_fluid_layer` | 任务运行到 98% 时水源已具备条件但不放置；`Guard` 移开后才补放并完成 47/47 |
+| 3 位宽投影 | `test_signs`（39 个目标，调色板 6 → 3 位）和 `test_rails`（50 个目标） | 修复 `LitematicParser.getPacked` 跨 64 位读取后，分别 39/39、50/50 完成，HARD=0、SOFT=0 |
+
+说明：
+
+- `test_fluid_order` 的调色板为 7 项（3 位），首次运行暴露了 `getPacked` 跨 64 位时把下一字左移 `bits - endOffset` 的错误；已按 Litematica 实际实现改为 `endOffset`，同时验证了旧测试投影。
+- 含水方块的水化只修改 `waterlogged`，不会破坏/重放方块实体数据；生存模式缺桶时保持干态等待，符合“先干放、后水化”的顺序。
+- 水生植物不会创造水，必须等目标格已有水；当前当层门禁也覆盖下层遗留的含水/植物，并在最后一层复查。当前只做轻量多假人占用检查，没有完整协作任务/共享解锁系统。
 
 ---
 

@@ -8,12 +8,14 @@ import dev.carpetlitematicaai.analysis.FluidFlowCache;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
 import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.FluidTargets;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.litematic.PlacementRole;
 import dev.carpetlitematicaai.litematic.RailSupport;
 import dev.carpetlitematicaai.litematic.SchematicPreprocessor;
 import dev.carpetlitematicaai.litematic.SignSupport;
+import dev.carpetlitematicaai.litematic.WaterloggedPlacement;
 import dev.carpetlitematicaai.movement.ServerNavigator;
 import dev.carpetlitematicaai.movement.ServerPathfinder;
 import dev.carpetlitematicaai.region.RegionClip;
@@ -27,6 +29,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -77,7 +80,7 @@ public final class PrinterJob {
     private enum WaitKind { SOFT, HARD, DEFERRED_REACH }
     private record WaitInfo(WaitKind kind, String message, boolean skippable) {}
     private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq,
-                             double centerDistanceSq) {}
+                             double centerDistanceSq, int waterRank) {}
 
     private static final int MAX_TICKETS = 512;
     private static final int MAX_ACTIONS_PER_TARGET = 10;
@@ -143,6 +146,7 @@ public final class PrinterJob {
     private final Map<BlockPos, Integer> deferAttempts = new HashMap<>();
     private final Map<BlockPos, Integer> targetAttempts = new HashMap<>();
     private final Map<BlockPos, String> deferredFluidSummaries = new LinkedHashMap<>();
+    private String fluidLayerNote = "";
     private final Set<BlockPos> softPending = new LinkedHashSet<>();
     private final Set<ChunkPos> tickets = new HashSet<>();
 
@@ -276,6 +280,7 @@ public final class PrinterJob {
         this.deferredReachFrom.clear();
         this.retryAfter.clear();
         this.deferredFluidSummaries.clear();
+        this.fluidLayerNote = "";
         this.softPending.clear();
         if (waits != null) {
             for (PersistedWait wait : waits) {
@@ -493,7 +498,7 @@ public final class PrinterJob {
 
         if (reusingScaffold && scaffoldOccupiesPendingTarget()) {
             scaffoldRetainedForNextLayer = false;
-            scaffolds.requestTeardown();
+            requestScaffoldTeardown();
             return false;
         }
         if (order == BuildOrder.CLUSTER_BFS) {
@@ -527,8 +532,8 @@ public final class PrinterJob {
             if (target.skipPlacement()) continue;
             BlockPos world = schematic.toWorld(anchor, target);
 
-            // 当前脚手架还在时，只复用能直接从脚手架位置够到的目标；够不到就等回收后去新区域。
-            if (reusingScaffold && !navigator.withinInteractReach(world)) continue;
+            // 当前脚手架还在时，只选择能从脚手架位置到达的目标；下层目标允许经安全下降到达。
+            if (reusingScaffold && !canUseScaffoldForTarget(player, world)) continue;
 
             if (!level.isLoaded(world)) {
                 ensureChunk(world);
@@ -537,6 +542,8 @@ public final class PrinterJob {
             }
 
             BlockState actual = level.getBlockState(world);
+            WaterloggedPlacement.Phase waterloggedPhase = WaterloggedPlacement.phase(target, actual);
+            boolean waterPlant = target.state() != null && FluidTargets.isWaterDependentPlant(target.state());
             boolean satisfied = false;
             boolean softSatisfied = false;
 
@@ -545,7 +552,7 @@ public final class PrinterJob {
             } else if (target.fluidFlow()) {
                 FluidState expectedFluid = target.state().getFluidState();
                 if (!actual.getFluidState().isEmpty()
-                        && actual.getFluidState().getType() == expectedFluid.getType()) {
+                        && FluidTargets.sameFluid(actual.getFluidState(), expectedFluid)) {
                     satisfied = true;
                 } else if (!actual.isAir() && actual.getFluidState().isEmpty()) {
                     setWait(rel, WaitKind.HARD, "流动流体位置被方块占用：" + ItemResolver.blockId(actual.getBlock()));
@@ -582,6 +589,16 @@ public final class PrinterJob {
                 if (tickCount < blockingRetryAfter.getOrDefault(rel, 0)) continue;
             }
 
+            if (waterloggedPhase != WaterloggedPlacement.Phase.NORMAL && !PrinterSettings.allowFluid()) {
+                setWait(rel, WaitKind.SOFT, "含水方块等待 fakeplayerPrinterAllowFluid 权限");
+                continue;
+            }
+            if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
+                    && PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
+                setWait(rel, WaitKind.SOFT, "等待其他玩家离开水化目标格");
+                continue;
+            }
+
             if (target.unresolved()) {
                 hardBlocked.putIfAbsent(rel, "整合包缺少方块 " + target.blockId());
                 clearWait(rel);
@@ -591,6 +608,12 @@ public final class PrinterJob {
                 hardBlocked.putIfAbsent(rel, target.unplaceableReason() != null
                         ? target.unplaceableReason() : "没有对应的生存物品");
                 clearWait(rel);
+                continue;
+            }
+
+            if (waterPlant
+                    && (actual.getFluidState().isEmpty() || !actual.getFluidState().is(FluidTags.WATER))) {
+                setWait(rel, WaitKind.SOFT, "等待水域先形成");
                 continue;
             }
 
@@ -604,16 +627,24 @@ public final class PrinterJob {
                     setWait(rel, WaitKind.SOFT, "流体放置权限关闭（fakeplayerPrinterAllowFluid=false）");
                     continue;
                 }
-                FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor);
+                FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
+                        relPos -> scopedTargets.contains(relPos));
                 if (!result.safe()) {
                     deferredFluidSummaries.put(rel, result.summary());
                     setWait(rel, WaitKind.SOFT, "流体延后：" + result.summary());
                     continue;
                 }
                 deferredFluidSummaries.remove(rel);
+                if (PlayerOccupancy.otherPlayerInBlock(level, world, player, !actual.isAir())) {
+                    setWait(rel, WaitKind.SOFT, "等待其他玩家离开水源目标格");
+                    continue;
+                }
             }
 
-            boolean obstacle = !actual.isAir();
+            boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
+            boolean obstacle = !actual.isAir()
+                    && waterloggedPhase != WaterloggedPlacement.Phase.WATERLOG
+                    && !waterPlantReplaceWater;
             boolean observer = PrinterSettings.redstoneSafety() && redstone.isObserver(rel);
             if (observer && !redstone.isCycleObserver(rel)) {
                 BlockPos front = redstone.frontDependency(rel);
@@ -623,15 +654,17 @@ public final class PrinterJob {
                 }
             }
 
-            if (needsSupportCheck(target) && !target.state().canSurvive(level, world)) {
+            BlockState supportProbe = waterloggedPhase == WaterloggedPlacement.Phase.DRY
+                    ? FluidTargets.dryState(target.state()) : target.state();
+            if (needsSupportCheck(target) && !supportProbe.canSurvive(level, world)) {
                 setWait(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
                 continue;
             }
-            if (!RailSupport.supportsReady(level, world, target.state())) {
+            if (!RailSupport.supportsReady(level, world, supportProbe)) {
                 setWait(rel, WaitKind.SOFT, "等待铁轨坡道高端方块就位");
                 continue;
             }
-            if (!SignSupport.supportsReady(level, world, target.state())) {
+            if (!SignSupport.supportsReady(level, world, supportProbe)) {
                 setWait(rel, WaitKind.SOFT, "等待告示牌支撑方块就位");
                 continue;
             }
@@ -646,10 +679,10 @@ public final class PrinterJob {
                     clearWait(rel);
                     continue;
                 }
-                if (target.fluidSource() && !hasAllMaterials(player, target)) {
-                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                if (target.fluidSource() && !hasAllMaterials(player, target, waterloggedPhase)) {
+                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target, waterloggedPhase));
                     if (PrinterSettings.allowRestock() && SupplyPointManager.hasPoints(playerName)) {
-                        restockSuggestion = firstMissingItem(player, target);
+                        restockSuggestion = firstMissingItem(player, target, waterloggedPhase);
                     }
                     continue;
                 }
@@ -658,10 +691,10 @@ public final class PrinterJob {
                     setWait(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
                     continue;
                 }
-                if (!hasAllMaterials(player, target)) {
-                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+                if (!hasAllMaterials(player, target, waterloggedPhase)) {
+                    setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target, waterloggedPhase));
                     if (PrinterSettings.allowRestock() && SupplyPointManager.hasPoints(playerName)) {
-                        restockSuggestion = firstMissingItem(player, target);
+                        restockSuggestion = firstMissingItem(player, target, waterloggedPhase);
                     }
                     continue;
                 }
@@ -673,7 +706,10 @@ public final class PrinterJob {
             boolean overhead = (dx == 0 && dz == 0 && dy >= 1 && dy <= 2);
             var railShape = target.state() == null ? null : RailSupport.shape(target.state());
             boolean curveWaiting = RailSupport.isCurve(railShape) && railCurveNeedsNeighbors(world, railShape);
-            int priority = observer ? 3 : (target.fluidSource() ? 2 : (curveWaiting ? 2 : 1));
+            boolean waterOperation = waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
+                    || (target.state() != null && FluidTargets.isWaterDependentPlant(target.state()));
+            int waterRank = waterOperation ? 1 : 0;
+            int priority = observer ? 3 : ((target.fluidSource() || waterOperation || curveWaiting) ? 2 : 1);
             double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
             double centerDistanceSq = 0.0;
             if (order.usesLayers() && schematic.sizeX() > 6 && schematic.sizeZ() > 6) {
@@ -683,7 +719,7 @@ public final class PrinterJob {
                 double cdz = target.z() - cz;
                 centerDistanceSq = cdx * cdx + cdz * cdz;
             }
-            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq));
+            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq, waterRank));
         }
 
         if (candidates.isEmpty()) {
@@ -696,7 +732,7 @@ public final class PrinterJob {
                 }
                 scaffoldRetainedForNextLayer = false;
                 if (!tryRetainScaffold()) {
-                    scaffolds.requestTeardown();
+                    requestScaffoldTeardown();
                 }
                 return false;
             }
@@ -712,17 +748,20 @@ public final class PrinterJob {
             orderComparator = Comparator.comparingInt((Candidate c) -> scheduler.clusterRank(c.rel()))
                     .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
+                    .thenComparingInt(Candidate::waterRank)
                     .thenComparingInt(c -> scheduler.bfsRank(c.rel()))
                     .thenComparingDouble(Candidate::distanceSq);
         } else if (order == BuildOrder.LAYER_ASC) {
             // 大面积楼层优先处理中心目标，再由内向外推进，最后从边缘退出。
             orderComparator = Comparator.comparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
+                    .thenComparingInt(Candidate::waterRank)
                     .thenComparingDouble(Candidate::centerDistanceSq)
                     .thenComparingDouble(Candidate::distanceSq);
         } else {
             orderComparator = Comparator.comparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
+                    .thenComparingInt(Candidate::waterRank)
                     .thenComparingDouble(Candidate::distanceSq);
         }
         candidates.sort(orderComparator);
@@ -758,6 +797,30 @@ public final class PrinterJob {
     }
 
     /**
+     * 复用脚手架时的候选过滤：同层目标仍要求在直接交互距离内；
+     * 下层目标允许通过脚手架柱安全下降后到达，交给 Navigator 执行。
+     */
+    private boolean canInteractNow(BlockPos world) {
+        if (navigator == null) return false;
+        if (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired()) return false;
+        return navigator.withinInteractReach(world);
+    }
+
+    private boolean canUseScaffoldForTarget(ServerPlayer player, BlockPos world) {
+        if (canInteractNow(world)) return true;
+        BlockPos feet = player.blockPosition();
+        if (world.getY() >= feet.getY()) return false;
+        if (!ServerPathfinder.isScaffoldingStand(level, feet)) return false;
+        return !ServerPathfinder.findPath(level, feet, world).isEmpty();
+    }
+
+    private void requestScaffoldTeardown() {
+        if (navigator != null
+                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired())) return;
+        scaffolds.requestTeardown();
+    }
+
+    /**
      * 在 LAYER_ASC 下保留脚手架跨层复用的前提：
      * 当前层没有“尚未等待、但离脚手架够不到”的目标。若有，必须先回收脚手架去新区域，
      * 否则层校验会把这些目标当成错误并误标为无法还原。
@@ -771,7 +834,7 @@ public final class PrinterJob {
             if (target.unresolved() || target.unplaceableReason() != null
                     || (!target.fluid() && target.primaryItem() == null)) continue;
             BlockPos world = schematic.toWorld(anchor, target);
-            if (navigator.withinInteractReach(world)) continue;
+            if (canInteractNow(world)) continue;
             if (!level.isLoaded(world)) return true;
             if (!isTargetSatisfied(target, world, level.getBlockState(world))) return true;
         }
@@ -805,7 +868,7 @@ public final class PrinterJob {
         BlockState actual = level.getBlockState(world);
         if (front.fluidFlow()) {
             return !actual.getFluidState().isEmpty()
-                    && actual.getFluidState().getType() == front.state().getFluidState().getType();
+                    && FluidTargets.sameFluid(actual.getFluidState(), front.state().getFluidState());
         }
         if (front.fluidSource()) {
             return actual == front.state() && actual.getFluidState().isSource();
@@ -924,6 +987,8 @@ public final class PrinterJob {
         }
 
         BlockState actual = level.getBlockState(world);
+        WaterloggedPlacement.Phase waterloggedPhase = WaterloggedPlacement.phase(target, actual);
+        boolean waterPlant = target.state() != null && FluidTargets.isWaterDependentPlant(target.state());
         boolean targetDone = isTargetSatisfied(target, world, actual);
         String scaffoldError = null;
 
@@ -967,18 +1032,38 @@ public final class PrinterJob {
             return;
         }
 
+        if (waterloggedPhase != WaterloggedPlacement.Phase.NORMAL && !PrinterSettings.allowFluid()) {
+            abortActive(rel, WaitKind.SOFT, "含水方块等待 fakeplayerPrinterAllowFluid 权限");
+            return;
+        }
+        if (waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
+                && PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
+            abortActive(rel, WaitKind.SOFT, "等待其他玩家离开水化目标格");
+            return;
+        }
+        if (waterPlant
+                && (actual.getFluidState().isEmpty() || !actual.getFluidState().is(FluidTags.WATER))) {
+            abortActive(rel, WaitKind.SOFT, "等待水域先形成");
+            return;
+        }
+
         if (target.fluidSource()) {
             if (!PrinterSettings.allowFluid()) {
                 abortActive(rel, WaitKind.SOFT, "流体放置权限关闭");
                 return;
             }
-            FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor);
+            FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
+                    relPos -> scopedTargets.contains(relPos));
             if (!result.safe()) {
                 deferredFluidSummaries.put(rel, result.summary());
                 abortActive(rel, WaitKind.SOFT, "流体延后：" + result.summary());
                 return;
             }
             deferredFluidSummaries.remove(rel);
+            if (PlayerOccupancy.otherPlayerInBlock(level, world, player, !actual.isAir())) {
+                abortActive(rel, WaitKind.SOFT, "等待其他玩家离开水源目标格");
+                return;
+            }
         }
 
         boolean observer = PrinterSettings.redstoneSafety() && redstone.isObserver(rel);
@@ -990,20 +1075,25 @@ public final class PrinterJob {
             }
         }
 
-        if (needsSupportCheck(target) && !target.state().canSurvive(level, world)) {
+        BlockState supportProbe = waterloggedPhase == WaterloggedPlacement.Phase.DRY
+                ? FluidTargets.dryState(target.state()) : target.state();
+        if (needsSupportCheck(target) && !supportProbe.canSurvive(level, world)) {
             abortActive(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
             return;
         }
-        if (!RailSupport.supportsReady(level, world, target.state())) {
+        if (!RailSupport.supportsReady(level, world, supportProbe)) {
             abortActive(rel, WaitKind.SOFT, "等待铁轨坡道高端方块就位");
             return;
         }
-        if (!SignSupport.supportsReady(level, world, target.state())) {
+        if (!SignSupport.supportsReady(level, world, supportProbe)) {
             abortActive(rel, WaitKind.SOFT, "等待告示牌支撑方块就位");
             return;
         }
 
-        boolean obstacle = !actual.isAir();
+        boolean waterPlantReplaceWater = waterPlant && actual.getFluidState().is(FluidTags.WATER);
+        boolean obstacle = !actual.isAir()
+                && waterloggedPhase != WaterloggedPlacement.Phase.WATERLOG
+                && !waterPlantReplaceWater;
         if (obstacle) {
             if (!PrinterSettings.allowBreak()) {
                 abortActive(rel, WaitKind.HARD, "破坏权限关闭（fakeplayerPrinterAllowBreak=false）");
@@ -1014,8 +1104,8 @@ public final class PrinterJob {
                 abortActive(rel, WaitKind.HARD, "当前方块无法破坏");
                 return;
             }
-            if (target.fluidSource() && !hasAllMaterials(player, target)) {
-                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+            if (target.fluidSource() && !hasAllMaterials(player, target, waterloggedPhase)) {
+                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target, waterloggedPhase));
                 return;
             }
         } else {
@@ -1023,14 +1113,16 @@ public final class PrinterJob {
                 abortActive(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
                 return;
             }
-            if (!hasAllMaterials(player, target)) {
-                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
+            if (!hasAllMaterials(player, target, waterloggedPhase)) {
+                abortActive(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target, waterloggedPhase));
                 return;
             }
         }
 
-        if (!navigator.withinInteractReach(world)) {
-            if (scaffolds.isReady()) {
+        if (!canInteractNow(world)) {
+            if (scaffolds.isReady()
+                    && !navigator.isScaffoldingDescending()
+                    && !navigator.isScaffoldingExitRequired()) {
                 // 在临时脚手架上够不到目标：先安全回收脚手架并延后该目标，避免在塔顶盲目移动
                 deferReach(rel, player, "当前脚手架位置够不到目标，先安全回收绕行");
                 return;
@@ -1122,7 +1214,9 @@ public final class PrinterJob {
                 abortActive(rel, WaitKind.HARD, "目标反复失败");
             }
         } else {
-            String error = placeBlock(player, target, world);
+            String error = waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
+                    ? waterlogBlock(player, target, world)
+                    : placeBlock(player, target, world, waterloggedPhase);
             if (error != null) {
                 abortActive(rel, WaitKind.HARD, error);
                 return;
@@ -1157,7 +1251,7 @@ public final class PrinterJob {
         }
         if (target.fluidFlow()) {
             return !actual.getFluidState().isEmpty()
-                    && actual.getFluidState().getType() == target.state().getFluidState().getType();
+                    && FluidTargets.sameFluid(actual.getFluidState(), target.state().getFluidState());
         }
         Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
         return mismatch == null || mismatch.kind() == Mismatch.Kind.SOFT;
@@ -1186,7 +1280,7 @@ public final class PrinterJob {
             pendingAbort = true;
             pendingAbortKind = kind;
             pendingAbortMessage = message;
-            scaffolds.requestTeardown();
+            requestScaffoldTeardown();
             if (!scaffolds.hasPlan()) {
                 pendingAbort = false;
                 clearActive(rel, kind, message);
@@ -1273,11 +1367,12 @@ public final class PrinterJob {
         return null;
     }
 
-    private String placeBlock(ServerPlayer player, BlockTarget target, BlockPos world) {
+    private String placeBlock(ServerPlayer player, BlockTarget target, BlockPos world,
+                              WaterloggedPlacement.Phase phase) {
         if (!PrinterSettings.allowPlace()) return "放置权限关闭";
-        if (!hasAllMaterials(player, target)) return "缺料";
+        if (!hasAllMaterials(player, target, phase)) return "缺料";
 
-        BlockState expected = placementState(target);
+        BlockState expected = placementState(target, phase);
         if (expected == null) return "方块无法识别";
         if (RailSupport.isRail(expected)) {
             RailSupport.alignPlayer(player, expected);
@@ -1317,10 +1412,14 @@ public final class PrinterJob {
         }
 
         if (!player.isCreative()) {
-            if (!MaterialHelper.consumeOne(player, target.primaryItem())) {
+            if (phase != WaterloggedPlacement.Phase.WATERLOG
+                    && !MaterialHelper.consumeOne(player, target.primaryItem())) {
                 return "放置后扣除主材料失败";
             }
-            if (target.extraItem() != null && !MaterialHelper.consumeOne(player, target.extraItem())) {
+            if ((phase == WaterloggedPlacement.Phase.NORMAL
+                    || phase == WaterloggedPlacement.Phase.WATERLOG)
+                    && target.extraItem() != null
+                    && !MaterialHelper.consumeOne(player, target.extraItem())) {
                 return "放置后扣除附加材料失败";
             }
             if (ItemResolver.returnsEmptyBucket(expected)) {
@@ -1341,11 +1440,53 @@ public final class PrinterJob {
         return null;
     }
 
+    /**
+     * 含水方块第二阶段：只把已经干放的方块改为 WATERLOGGED=true。
+     * 不破坏原有方块、不重放 BlockEntity 数据，也不消耗方块主材料。
+     */
+    private String waterlogBlock(ServerPlayer player, BlockTarget target, BlockPos world) {
+        if (!PrinterSettings.allowPlace()) return "放置权限关闭";
+        if (!PrinterSettings.allowFluid()) return "含水方块等待 fakeplayerPrinterAllowFluid 权限";
+        if (!hasAllMaterials(player, target, WaterloggedPlacement.Phase.WATERLOG)) return "缺料";
+        BlockState expected = target.state();
+        if (expected == null) return "方块无法识别";
+        BlockState actual = level.getBlockState(world);
+        if (actual != FluidTargets.dryState(expected)) {
+            return "含水方块已不处于干放状态";
+        }
+        if (PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
+            return "等待其他玩家离开水化目标格";
+        }
+        if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
+            return "服务器拒绝水化该方块";
+        }
+        fluidCache.markDirtyAround(world);
+        if (!player.isCreative()) {
+            if (target.extraItem() == null
+                    || !MaterialHelper.consumeOne(player, target.extraItem())) {
+                return "水化后扣除液体桶失败";
+            }
+            if (ItemResolver.returnsEmptyBucket(expected)) {
+                MaterialHelper.giveOrDrop(player, new ItemStack(Items.BUCKET));
+            }
+        }
+        level.playSound(null, world, expected.getSoundType().getPlaceSound(), SoundSource.BLOCKS,
+                0.9f, 0.9f + level.getRandom().nextFloat() * 0.15f);
+        return null;
+    }
+
     private static BlockState placementState(BlockTarget target) {
+        return placementState(target, WaterloggedPlacement.Phase.NORMAL);
+    }
+
+    private static BlockState placementState(BlockTarget target, WaterloggedPlacement.Phase phase) {
         BlockState state = target.state();
         if (state != null && target.preprocessedPistonExtended()
                 && state.hasProperty(PistonBaseBlock.EXTENDED)) {
-            return state.setValue(PistonBaseBlock.EXTENDED, false);
+            state = state.setValue(PistonBaseBlock.EXTENDED, false);
+        }
+        if (state != null && phase == WaterloggedPlacement.Phase.DRY) {
+            state = FluidTargets.dryState(state);
         }
         return state;
     }
@@ -1421,10 +1562,20 @@ public final class PrinterJob {
     // ------------------------------------------------------------------
 
     private boolean hasAllMaterials(ServerPlayer player, BlockTarget target) {
+        return hasAllMaterials(player, target, WaterloggedPlacement.Phase.NORMAL);
+    }
+
+    private boolean hasAllMaterials(ServerPlayer player, BlockTarget target, WaterloggedPlacement.Phase phase) {
         if (player.isCreative()) return true;
         Map<Item, Integer> needed = new LinkedHashMap<>();
-        if (target.primaryItem() != null) needed.merge(target.primaryItem(), 1, Integer::sum);
-        if (target.extraItem() != null) needed.merge(target.extraItem(), 1, Integer::sum);
+        if (phase == WaterloggedPlacement.Phase.WATERLOG) {
+            if (target.extraItem() != null) needed.merge(target.extraItem(), 1, Integer::sum);
+        } else {
+            if (target.primaryItem() != null) needed.merge(target.primaryItem(), 1, Integer::sum);
+            if (phase == WaterloggedPlacement.Phase.NORMAL && target.extraItem() != null) {
+                needed.merge(target.extraItem(), 1, Integer::sum);
+            }
+        }
         for (Map.Entry<Item, Integer> entry : needed.entrySet()) {
             if (MaterialHelper.count(player, entry.getKey()) < entry.getValue()) return false;
         }
@@ -1432,21 +1583,37 @@ public final class PrinterJob {
     }
 
     private String missingMaterialText(ServerPlayer player, BlockTarget target) {
+        return missingMaterialText(player, target, WaterloggedPlacement.Phase.NORMAL);
+    }
+
+    private String missingMaterialText(ServerPlayer player, BlockTarget target, WaterloggedPlacement.Phase phase) {
         if (player.isCreative()) return "无";
         List<String> missing = new ArrayList<>();
-        if (target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) {
+        if (phase != WaterloggedPlacement.Phase.WATERLOG
+                && target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) {
             missing.add(MaterialHelper.itemName(target.primaryItem()).getString());
         }
-        if (target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) {
+        if ((phase == WaterloggedPlacement.Phase.WATERLOG || phase == WaterloggedPlacement.Phase.NORMAL)
+                && target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) {
             missing.add(MaterialHelper.itemName(target.extraItem()).getString());
         }
         return missing.isEmpty() ? "背包数量不足" : String.join("、", missing);
     }
 
     private Item firstMissingItem(ServerPlayer player, BlockTarget target) {
+        return firstMissingItem(player, target, WaterloggedPlacement.Phase.NORMAL);
+    }
+
+    private Item firstMissingItem(ServerPlayer player, BlockTarget target, WaterloggedPlacement.Phase phase) {
         if (player.isCreative()) return null;
-        if (target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) return target.primaryItem();
-        if (target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) return target.extraItem();
+        if (phase != WaterloggedPlacement.Phase.WATERLOG
+                && target.primaryItem() != null && MaterialHelper.count(player, target.primaryItem()) < 1) {
+            return target.primaryItem();
+        }
+        if ((phase == WaterloggedPlacement.Phase.WATERLOG || phase == WaterloggedPlacement.Phase.NORMAL)
+                && target.extraItem() != null && MaterialHelper.count(player, target.extraItem()) < 1) {
+            return target.extraItem();
+        }
         return null;
     }
 
@@ -1487,7 +1654,7 @@ public final class PrinterJob {
             ensureChunk(supply);
             return;
         }
-        if (!navigator.withinInteractReach(supply)) {
+        if (!canInteractNow(supply)) {
             if (!PrinterSettings.allowMove()) {
                 restockItem = null;
                 restockSupply = null;
@@ -1540,19 +1707,22 @@ public final class PrinterJob {
             if (count >= 64) break;
             if (target.skipPlacement()) continue;
             if (hardBlocked.containsKey(target.relativePos())) continue;
-            boolean uses = target.primaryItem() == item || target.extraItem() == item;
-            if (!uses) continue;
             BlockPos world = schematic.toWorld(anchor, target);
             if (!level.isLoaded(world)) {
-                count++;
+                if (target.primaryItem() == item || target.extraItem() == item) count++;
                 continue;
             }
             BlockState actual = level.getBlockState(world);
             if (target.fluidSource()) {
-                if (!(actual == target.state() && actual.getFluidState().isSource())) count++;
+                if ((target.primaryItem() == item || target.extraItem() == item)
+                        && !(actual == target.state() && actual.getFluidState().isSource())) {
+                    count++;
+                }
             } else if (target.fluidFlow()) {
                 // 流动流体不需要单独材料
             } else {
+                WaterloggedPlacement.Phase phase = WaterloggedPlacement.phase(target, actual);
+                if (!usesInPhase(target, phase, item)) continue;
                 Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
                 if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) count++;
             }
@@ -1563,6 +1733,129 @@ public final class PrinterJob {
     // ------------------------------------------------------------------
     // 层结束、校验与推进
     // ------------------------------------------------------------------
+
+    /**
+     * 当层放水门禁：读取已延后的本层水源及其模拟结果，区分“缺本层/下层围挡”和
+     * “只依赖上层”。只有后者允许推进；已具备放水条件的水源必须在本层收尾前放置。
+     */
+    private boolean blockLayerForCurrentFluid(int layerWorldY) {
+        fluidLayerNote = "";
+        if (!PrinterSettings.allowFluid()) return false;
+        boolean lastLayer = currentLayer >= lastScopedLayer;
+        Iterable<BlockTarget> sourceTargets = lastLayer
+                ? schematic.targets().values() : schematic.targetsInLayer(currentLayer);
+        for (BlockTarget target : sourceTargets) {
+            if (!target.fluidSource()) continue;
+            BlockPos rel = target.relativePos();
+            if (!scopedTargets.contains(rel)) continue;
+            if (hardBlocked.containsKey(rel) || blockingIssues.containsKey(rel)) continue;
+            if (target.unresolved() || target.unplaceableReason() != null) continue;
+            WaitInfo wait = waitReasons.get(rel);
+            if (wait != null && (wait.kind() == WaitKind.HARD || wait.kind() == WaitKind.DEFERRED_REACH)) continue;
+
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) {
+                ensureChunk(world);
+                fluidLayerNote = "本层水源 " + world.toShortString() + " 等待区块加载";
+                return true;
+            }
+            BlockState actual = level.getBlockState(world);
+            if (actual == target.state() && actual.getFluidState().isSource()) continue;
+
+            FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
+                    relPos -> scopedTargets.contains(relPos));
+            if (result.safe()) {
+                fluidLayerNote = "本层水源 " + world.toShortString() + " 已具备放水条件，等待放置";
+                setWait(rel, WaitKind.SOFT, "本层流体已就绪，等待放置");
+                return true;
+            }
+
+            BlockPos blockerThisOrLower = null;
+            BlockPos blockerUpper = null;
+            for (BlockPos blocker : result.blockerPositions()) {
+                if (blocker.getY() <= layerWorldY) {
+                    blockerThisOrLower = blocker;
+                    break;
+                }
+                if (blockerUpper == null) blockerUpper = blocker;
+            }
+            if (blockerThisOrLower != null) {
+                BlockTarget blockerTarget = schematic.targets().get(schematic.toRelative(anchor, blockerThisOrLower));
+                String blockerName = blockerTarget != null ? blockerTarget.blockId()
+                        : ItemResolver.blockId(level.getBlockState(blockerThisOrLower).getBlock());
+                String reason = "流体等待本层围挡/内部物体：" + blockerName
+                        + " @ " + blockerThisOrLower.toShortString();
+                fluidLayerNote = "本层水源 " + world.toShortString() + " " + reason;
+                setWait(rel, WaitKind.SOFT, reason);
+                return true;
+            }
+            if (blockerUpper != null) {
+                fluidLayerNote = "本层水源 " + world.toShortString()
+                        + " 只依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填";
+                setWait(rel, WaitKind.SOFT,
+                        "流体依赖上层 Y=" + blockerUpper.getY() + "，允许后续回填");
+            } else if (fluidLayerNote.isEmpty()) {
+                fluidLayerNote = "本层水源 " + world.toShortString() + " 仍未满足安全条件：" + result.summary();
+            }
+        }
+
+        // 已经干放的含水方块必须完成水化，不能因为等待水桶而提前封顶。
+        for (BlockTarget target : schematic.targets().values()) {
+            if (target.state() == null || target.skipPlacement()) continue;
+            if (target.relativePos().getY() > currentLayer) continue;
+            BlockPos rel = target.relativePos();
+            if (!scopedTargets.contains(rel)) continue;
+            if (hardBlocked.containsKey(rel) || blockingIssues.containsKey(rel)) continue;
+            if (!FluidTargets.isWaterloggedTarget(target.state())) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) continue;
+            if (WaterloggedPlacement.phase(target, level.getBlockState(world))
+                    == WaterloggedPlacement.Phase.WATERLOG) {
+                fluidLayerNote = "本层含水方块 " + world.toShortString() + " 等待水化";
+                return true;
+            }
+        }
+
+        // 依赖已建层水源的水生植物要等水流到达后再种；只有上层水源时可以推进。
+        Set<BlockPos> currentLayerWaterReach = null;
+        for (BlockTarget target : schematic.targets().values()) {
+            if (target.state() == null || target.skipPlacement()) continue;
+            if (target.relativePos().getY() > currentLayer) continue;
+            if (!FluidTargets.isWaterDependentPlant(target.state())) continue;
+            if (target.unplaceableReason() != null
+                    || (!target.fluid() && target.primaryItem() == null)) continue;
+            BlockPos rel = target.relativePos();
+            if (!scopedTargets.contains(rel)) continue;
+            if (hardBlocked.containsKey(rel) || blockingIssues.containsKey(rel)) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) continue;
+            if (level.getBlockState(world).getFluidState().is(FluidTags.WATER)) continue;
+            if (currentLayerWaterReach == null) {
+                currentLayerWaterReach = collectWaterReachThroughLayer(layerWorldY);
+            }
+            if (currentLayerWaterReach.contains(world)) {
+                fluidLayerNote = "本层水生植物 " + world.toShortString() + " 等待水域形成";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Set<BlockPos> collectWaterReachThroughLayer(int layerWorldY) {
+        Set<BlockPos> reach = new HashSet<>();
+        for (BlockTarget target : schematic.targets().values()) {
+            if (!target.fluidSource()) continue;
+            if (!scopedTargets.contains(target.relativePos())) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (world.getY() > layerWorldY) continue;
+            reach.add(world.immutable());
+            if (!level.isLoaded(world)) continue;
+            FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
+                    relPos -> scopedTargets.contains(relPos));
+            reach.addAll(result.flow());
+        }
+        return reach;
+    }
 
     private void handleNoCandidate(ServerPlayer player) {
         BuildOrder order = buildOrder();
@@ -1612,6 +1905,8 @@ public final class PrinterJob {
             return;
         }
 
+        if (blockLayerForCurrentFluid(anchor.getY() + currentLayer)) return;
+
         if (!PrinterSettings.verifyEachLayer()) {
             advanceLayer();
             return;
@@ -1653,6 +1948,7 @@ public final class PrinterJob {
 
     private void advanceLayer() {
         scaffoldRetainedForNextLayer = false;
+        fluidLayerNote = "";
         if (currentLayer >= lastScopedLayer) {
             if (!finalizing) {
                 finalizing = true;
@@ -1911,6 +2207,9 @@ public final class PrinterJob {
                 String summary = deferredFluidSummaries.values().stream().findFirst().orElse("等待围堵完成");
                 lines.add("延后流体：" + deferredFluids + " 个（" + summary + "）");
             }
+            if (!fluidLayerNote.isBlank()) {
+                lines.add("本层流体：" + fluidLayerNote);
+            }
             if (deferredObservers > 0) lines.add("延后侦测器：" + deferredObservers + " 个（等待输入方块或环内触发源）");
             if (!restockNotice.isBlank()) lines.add("补给：" + restockNotice);
 
@@ -2047,7 +2346,9 @@ public final class PrinterJob {
                 if (!(actual == target.state() && actual.getFluidState().isSource())) addNeeds(need, target);
             } else {
                 Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
-                if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) addNeeds(need, target);
+                if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) {
+                    addNeeds(need, target, WaterloggedPlacement.phase(target, actual));
+                }
             }
         }
         List<String> result = new ArrayList<>();
@@ -2064,7 +2365,25 @@ public final class PrinterJob {
     }
 
     private void addNeeds(Map<Item, Integer> need, BlockTarget target) {
+        addNeeds(need, target, WaterloggedPlacement.Phase.NORMAL);
+    }
+
+    private void addNeeds(Map<Item, Integer> need, BlockTarget target, WaterloggedPlacement.Phase phase) {
+        if (phase == WaterloggedPlacement.Phase.WATERLOG) {
+            if (target.extraItem() != null) need.merge(target.extraItem(), 1, Integer::sum);
+            return;
+        }
+        if (phase == WaterloggedPlacement.Phase.DRY) {
+            if (target.primaryItem() != null) need.merge(target.primaryItem(), 1, Integer::sum);
+            return;
+        }
         if (target.primaryItem() != null) need.merge(target.primaryItem(), 1, Integer::sum);
         if (target.extraItem() != null) need.merge(target.extraItem(), 1, Integer::sum);
+    }
+
+    private static boolean usesInPhase(BlockTarget target, WaterloggedPlacement.Phase phase, Item item) {
+        if (phase == WaterloggedPlacement.Phase.WATERLOG) return target.extraItem() == item;
+        if (phase == WaterloggedPlacement.Phase.DRY) return target.primaryItem() == item;
+        return target.primaryItem() == item || target.extraItem() == item;
     }
 }

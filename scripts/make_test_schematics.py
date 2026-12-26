@@ -419,5 +419,56 @@ def main():
     write_schematic(os.path.join(outdir, "test_signs.litematic"), "test_signs", size14, palette14, indices14,
                     tile_entities=tile_entities14)
 
+    # 15) 当层围挡放水：下层完整水池，上层全平台。验证水源在本层就放，不必等上层建完。
+    size15 = (5, 3, 5)
+    palette15 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+        palette_entry("minecraft:water", level="0"),
+    ]
+    mapping15 = {}
+    for x in range(5):
+        for z in range(5):
+            mapping15[(x, 0, z)] = "stone"
+            if x in (0, 4) or z in (0, 4):
+                mapping15[(x, 1, z)] = "stone"
+    mapping15[(2, 1, 2)] = "water"
+    for x in range(5):
+        mapping15[(x, 2, 0)] = "stone"
+    indices15 = indices_from_map(size15, mapping15, {"air": 0, "stone": 1, "water": 2})
+    write_schematic(os.path.join(outdir, "test_fluid_layer.litematic"), "test_fluid_layer",
+                    size15, palette15, indices15)
+
+    # 16) 放水顺序：水池内部有固体柱、含水楼梯/栅栏、海带/海草。
+    size16 = (7, 2, 7)
+    palette16 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+        palette_entry("minecraft:water", level="0"),
+        palette_entry("minecraft:oak_stairs", facing="east", half="bottom", shape="straight", waterlogged="true"),
+        palette_entry("minecraft:oak_fence", north="false", east="false", south="false", west="false",
+                      waterlogged="true"),
+        palette_entry("minecraft:kelp", age="0"),
+        palette_entry("minecraft:seagrass"),
+    ]
+    mapping16 = {}
+    for x in range(7):
+        for z in range(7):
+            mapping16[(x, 0, z)] = "stone"
+            if x in (0, 6) or z in (0, 6):
+                mapping16[(x, 1, z)] = "stone"
+    mapping16[(3, 1, 3)] = "water"
+    mapping16[(2, 1, 3)] = "stone"          # 水内固体柱，必须先于水
+    mapping16[(2, 1, 2)] = "waterlogged_stairs"
+    mapping16[(4, 1, 2)] = "waterlogged_fence"
+    mapping16[(1, 1, 1)] = "kelp"
+    mapping16[(5, 1, 5)] = "seagrass"
+    indices16 = indices_from_map(size16, mapping16, {
+        "air": 0, "stone": 1, "water": 2, "waterlogged_stairs": 3,
+        "waterlogged_fence": 4, "kelp": 5, "seagrass": 6,
+    })
+    write_schematic(os.path.join(outdir, "test_fluid_order.litematic"), "test_fluid_order",
+                    size16, palette16, indices16)
+
 if __name__ == "__main__":
     main()

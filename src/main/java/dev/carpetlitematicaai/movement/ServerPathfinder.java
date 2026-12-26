@@ -34,6 +34,8 @@ public final class ServerPathfinder {
     private static final int MAX_NODES = 9000;
     /** 站在临时脚手架上的额外寻路代价：约为普通行走的 8 倍，优先使用已建楼梯/地板。 */
     private static final int SCAFFOLD_SUPPORT_COST = 80;
+    /** 沿脚手架柱垂直上下：比绕路/新搭脚手架便宜，也明显低于危险跳落。 */
+    private static final int SCAFFOLD_VERTICAL_COST = 4;
     private static final Direction[] CARDINALS = {
             Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST
     };
@@ -49,7 +51,11 @@ public final class ServerPathfinder {
         if (withinReachFromFeet(startFeet, target, PATH_GOAL_REACH) && isStandable(level, startFeet)) {
             return List.of(startFeet);
         }
-        return search(level, startFeet, pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH), target, 24, 20);
+        Predicate<BlockPos> goal = pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH);
+        List<BlockPos> preferred = search(level, startFeet,
+                goal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20);
+        if (!preferred.isEmpty()) return preferred;
+        return search(level, startFeet, goal, target, 24, 20);
     }
 
     /**
@@ -65,6 +71,9 @@ public final class ServerPathfinder {
         if (validGoal.test(startFeet) && isStandable(level, startFeet)) {
             return List.of(startFeet);
         }
+        List<BlockPos> preferred = search(level, startFeet,
+                validGoal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20);
+        if (!preferred.isEmpty()) return preferred;
         return search(level, startFeet, validGoal, target, 24, 20);
     }
 
@@ -178,6 +187,21 @@ public final class ServerPathfinder {
                                             int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
         List<Neighbor> result = new ArrayList<>(12);
         if (!isStandable(level, pos)) return result;
+
+        // 脚手架柱内的直达上下移动；不叠加普通脚手架大额代价，也不当作下落。
+        if (pos.getY() - 1 >= minY
+                && level.getBlockState(pos.below()).is(Blocks.SCAFFOLDING)) {
+            BlockPos down = pos.below();
+            if (isStandable(level, down)) result.add(new Neighbor(down, SCAFFOLD_VERTICAL_COST));
+        }
+        if (pos.getY() + 1 <= maxY) {
+            BlockPos up = pos.above();
+            if ((level.getBlockState(pos).is(Blocks.SCAFFOLDING)
+                    || level.getBlockState(up).is(Blocks.SCAFFOLDING))
+                    && isStandable(level, up)) {
+                result.add(new Neighbor(up, SCAFFOLD_VERTICAL_COST));
+            }
+        }
 
         for (Direction dir : CARDINALS) {
             int nx = pos.getX() + dir.getStepX();
@@ -303,6 +327,42 @@ public final class ServerPathfinder {
         return distance - 1;
     }
 
+    /** 脚部格本身位于脚手架柱内部（不是站在柱顶）。 */
+    public static boolean isScaffoldingColumnNode(ServerLevel level, BlockPos feet) {
+        if (!level.isLoaded(feet) || !level.getBlockState(feet).is(Blocks.SCAFFOLDING)) return false;
+        BlockPos headPos = feet.above();
+        if (!level.isLoaded(headPos)) return false;
+        return level.getBlockState(headPos).is(Blocks.SCAFFOLDING)
+                || isBodySpace(level, headPos);
+    }
+
+    /** 站在脚手架柱顶，或位于脚手架柱内部。 */
+    public static boolean isScaffoldingStand(ServerLevel level, BlockPos feet) {
+        if (isScaffoldingColumnNode(level, feet)) return true;
+        if (!level.isLoaded(feet)) return false;
+        BlockPos below = feet.below();
+        return level.isLoaded(below) && level.getBlockState(below).is(Blocks.SCAFFOLDING)
+                && isBodySpace(level, feet) && isBodySpace(level, feet.above());
+    }
+
+    /** 从一个脚手架节点垂直下降到下一格脚手架节点。 */
+    public static boolean isScaffoldDescentStep(ServerLevel level, BlockPos from, BlockPos to) {
+        return from.getX() == to.getX() && from.getZ() == to.getZ()
+                && to.getY() == from.getY() - 1
+                && level.isLoaded(to)
+                && level.getBlockState(to).is(Blocks.SCAFFOLDING)
+                && isScaffoldingStand(level, from)
+                && isStandable(level, to);
+    }
+
+    public static boolean isScaffoldAscentStep(ServerLevel level, BlockPos from, BlockPos to) {
+        return from.getX() == to.getX() && from.getZ() == to.getZ()
+                && to.getY() == from.getY() + 1
+                && level.isLoaded(to)
+                && isStandable(level, to)
+                && (isScaffoldingStand(level, from) || isScaffoldingColumnNode(level, from));
+    }
+
     public static boolean isHazardBlock(BlockState state) {
         return state.is(Blocks.LAVA) || state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE)
                 || state.is(Blocks.CACTUS) || state.is(Blocks.SWEET_BERRY_BUSH)
@@ -310,6 +370,7 @@ public final class ServerPathfinder {
     }
 
     public static boolean isStandable(ServerLevel level, BlockPos feet) {
+        if (isScaffoldingColumnNode(level, feet)) return true;
         if (!isBodySpace(level, feet) || !isBodySpace(level, feet.above())) return false;
         BlockPos belowPos = feet.below();
         if (!level.isLoaded(belowPos)) return false;
