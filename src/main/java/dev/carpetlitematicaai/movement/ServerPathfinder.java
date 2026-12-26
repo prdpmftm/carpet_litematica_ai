@@ -160,6 +160,13 @@ public final class ServerPathfinder {
     public static boolean isTowerBase(ServerLevel level, BlockPos feet, BlockPos target, int maxHeight,
                                       Predicate<BlockPos> forbidden) {
         if (!isStandable(level, feet)) return false;
+        BlockPos below = feet.below();
+        BlockState belowState = level.getBlockState(below);
+        if (!belowState.isFaceSturdy(level, below, Direction.UP)
+                && !belowState.is(Blocks.SCAFFOLDING)
+                && !ScaffoldSupport.isFullSnowSupport(belowState)) {
+            return false;
+        }
         if (forbidden.test(feet)) return false;
         // Level 3：狭窄竖井/死胡同不搭脚手架，直接跳过基座。
         if (isNarrowTowerSite(level, feet)) return false;
@@ -265,8 +272,7 @@ public final class ServerPathfinder {
         }
         if (pos.getY() + 1 <= maxY) {
             BlockPos up = pos.above();
-            if ((level.getBlockState(pos).is(Blocks.SCAFFOLDING)
-                    || level.getBlockState(up).is(Blocks.SCAFFOLDING))
+            if (level.getBlockState(pos).is(Blocks.SCAFFOLDING)
                     && isStandable(level, up)) {
                 result.add(new Neighbor(up, SCAFFOLD_VERTICAL_COST));
             }
@@ -529,8 +535,9 @@ public final class ServerPathfinder {
     public static boolean isScaffoldAscentStep(ServerLevel level, BlockPos from, BlockPos to) {
         return from.getX() == to.getX() && from.getZ() == to.getZ()
                 && to.getY() == from.getY() + 1
+                && level.isLoaded(from)
                 && level.isLoaded(to)
-                && level.getBlockState(to).is(Blocks.SCAFFOLDING)
+                && level.getBlockState(from).is(Blocks.SCAFFOLDING)
                 && isStandable(level, to)
                 && isStandable(level, from);
     }

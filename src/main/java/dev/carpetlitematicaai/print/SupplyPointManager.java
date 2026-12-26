@@ -206,7 +206,7 @@ public final class SupplyPointManager {
             for (int slot = 0; slot < container.getContainerSize() && remaining > 0; slot++) {
                 ItemStack stack = container.getItem(slot);
                 if (stack.isEmpty() || stack.getItem() != item) continue;
-                int room = MaterialHelper.capacityFor(player, new ItemStack(item));
+                int room = MaterialHelper.capacityFor(player, stack);
                 int amount = Math.min(Math.min(stack.getCount(), remaining), room);
                 if (amount <= 0) break;
                 int moved = moveOut(container, slot, player, amount);
@@ -231,21 +231,21 @@ public final class SupplyPointManager {
                 for (int inner = 0; inner < items.size() && remaining > 0; inner++) {
                     ItemStack inside = items.get(inner);
                     if (inside.isEmpty() || inside.getItem() != item) continue;
-                    int room = MaterialHelper.capacityFor(player, new ItemStack(item));
+                    int room = MaterialHelper.capacityFor(player, inside);
                     int amount = Math.min(Math.min(inside.getCount(), remaining), room);
                     if (amount <= 0) break;
-                    ItemStack moved = inside.copy();
-                    moved.setCount(amount);
-                    inside.shrink(amount);
-                    if (inside.isEmpty()) items.set(inner, ItemStack.EMPTY);
-                    if (player.getInventory().add(moved.copy())) {
-                        shulkerTaken += amount;
-                        remaining -= amount;
+                    ItemStack attempt = inside.copyWithCount(amount);
+                    player.getInventory().add(attempt);
+                    int moved = amount - attempt.getCount();
+                    if (moved > 0) {
+                        inside.shrink(moved);
+                        if (inside.isEmpty()) items.set(inner, ItemStack.EMPTY);
+                        shulkerTaken += moved;
+                        remaining -= moved;
                         shulkerSources.add(new StockLocation(spot.pos(), slot, true, inner));
                         changed = true;
-                    } else {
-                        // 背包实际放不下时恢复，避免潜影盒内容丢失。
-                        inside.grow(amount);
+                    }
+                    if (!attempt.isEmpty()) {
                         break;
                     }
                 }

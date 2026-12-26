@@ -88,16 +88,21 @@ public final class FluidFlowCache {
                 Set.of(source.immutable()), Set.of(), true);
     }
 
-    /** 将变化坐标影响半径内的缓存条目标记为 dirty；不立即重算。 */
+    /** 将变化坐标影响半径内或涉及模拟路径/围堵/风险格的缓存条目标记为 dirty；不立即重算。 */
     public void markDirtyAround(BlockPos changed) {
         if (changed == null) return;
         for (Map.Entry<BlockPos, Entry> e : entries.entrySet()) {
+            Entry entry = e.getValue();
+            if (entry.dirty) continue;
             BlockPos source = e.getKey();
-            if (Math.abs(source.getX() - changed.getX()) <= HORIZONTAL_RADIUS
+            boolean nearSource = Math.abs(source.getX() - changed.getX()) <= HORIZONTAL_RADIUS
                     && Math.abs(source.getZ() - changed.getZ()) <= HORIZONTAL_RADIUS
-                    && Math.abs(source.getY() - changed.getY()) <= VERTICAL_RADIUS
-                    && !e.getValue().dirty) {
-                e.getValue().dirty = true;
+                    && Math.abs(source.getY() - changed.getY()) <= VERTICAL_RADIUS;
+            if (nearSource
+                    || entry.result.blockerPositions().contains(changed)
+                    || entry.result.hazards().containsKey(changed)
+                    || entry.result.flow().contains(changed)) {
+                entry.dirty = true;
                 dirtyMarks++;
             }
         }

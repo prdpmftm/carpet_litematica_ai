@@ -204,7 +204,7 @@ public final class PrinterManager {
             throw new IOException("找不到投影文件：'" + normalizedName + "'（已自动查找 Litematica 目录 "
                     + litematicaSchematicsDir + " 及备用目录 " + schematicsDir + "）");
         }
-        LitematicSchematic schematic = LitematicParser.load(path);
+        LitematicSchematic schematic = LitematicParser.load(path, normalizedName);
         RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
 
         int sources = 0, safe = 0, unsafe = 0;
@@ -402,7 +402,7 @@ public final class PrinterManager {
         if (!Files.isRegularFile(path)) {
             throw new IOException("恢复失败：找不到原投影 " + saved.schematic());
         }
-        LitematicSchematic schematic = LitematicParser.load(path);
+        LitematicSchematic schematic = LitematicParser.load(path, saved.schematic());
         RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
         RegionClip clip = saved.clip();
         if (clip != null && clip.targets(schematic).isEmpty()) {
@@ -445,7 +445,10 @@ public final class PrinterManager {
     }
 
     public static SupplyPointManager.SupplyPoint addSupply(String playerName, BlockPos pos, String label) {
-        return SupplyPointManager.add(playerName, pos, label);
+        SupplyPointManager.SupplyPoint point = SupplyPointManager.add(playerName, pos, label);
+        PrinterJob job = JOBS.get(playerName);
+        if (job != null) job.onSupplyChanged();
+        return point;
     }
 
     public static List<SupplyPointManager.SupplyPoint> supplyPoints(String playerName) {
@@ -453,7 +456,12 @@ public final class PrinterManager {
     }
 
     public static boolean removeSupply(String playerName, String indexOrLabel) {
-        return SupplyPointManager.remove(playerName, indexOrLabel);
+        boolean removed = SupplyPointManager.remove(playerName, indexOrLabel);
+        if (removed) {
+            PrinterJob job = JOBS.get(playerName);
+            if (job != null) job.onSupplyChanged();
+        }
+        return removed;
     }
 
 }

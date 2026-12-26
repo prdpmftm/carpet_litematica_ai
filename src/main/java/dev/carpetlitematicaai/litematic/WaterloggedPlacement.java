@@ -1,5 +1,6 @@
 package dev.carpetlitematicaai.litematic;
 
+import dev.carpetlitematicaai.verify.LayerVerifier;
 import net.minecraft.world.level.block.state.BlockState;
 
 /**
@@ -12,11 +13,22 @@ public final class WaterloggedPlacement {
     private WaterloggedPlacement() {}
 
     public static Phase phase(BlockTarget target, BlockState actual) {
-        if (target.state() == null || !FluidTargets.isWaterloggedTarget(target.state())) {
+        BlockState expected = target.state();
+        if (expected == null || !FluidTargets.isWaterloggedTarget(expected)) {
             return Phase.NORMAL;
         }
-        if (actual == target.state()) return Phase.NORMAL;
-        if (actual == FluidTargets.dryState(target.state())) return Phase.WATERLOG;
+        if (actual == expected) return Phase.NORMAL;
+        if (actual.getBlock() == expected.getBlock()) {
+            if (FluidTargets.isWaterloggedTarget(actual)
+                    && LayerVerifier.onlySoftPropertiesDiffer(expected, actual)) {
+                return Phase.NORMAL;
+            }
+            BlockState dry = FluidTargets.dryState(expected);
+            if (!FluidTargets.isWaterloggedTarget(actual)
+                    && (actual == dry || LayerVerifier.onlySoftPropertiesDiffer(dry, actual))) {
+                return Phase.WATERLOG;
+            }
+        }
         return Phase.DRY;
     }
 
