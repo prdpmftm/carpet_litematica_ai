@@ -546,7 +546,8 @@ public final class FakeplayerPrintCommand {
     private static int originSet(CommandContext<CommandSourceStack> ctx) {
         RegionSelection sel = RegionManager.selection();
         ServerLevel level = ctx.getSource().getLevel();
-        if (sel.dimension() != null && !sel.matchesDimension(level)) {
+        if ((sel.pos1() != null || sel.pos2() != null)
+                && sel.dimension() != null && !sel.matchesDimension(level)) {
             error(ctx, "选区与投影原点必须在同一维度；请先在当前维度重新框选");
             return 0;
         }
@@ -594,8 +595,9 @@ public final class FakeplayerPrintCommand {
 
     private static List<Integer> sampleAxis(int min, int max) {
         List<Integer> values = new ArrayList<>();
-        int step = Math.max(1, (max - min) / 64);
-        for (int v = min; v <= max; v += step) values.add(v);
+        long span = (long) max - (long) min;
+        long step = Math.max(1L, span / 64L);
+        for (long v = min; v <= max; v += step) values.add((int) v);
         if (values.isEmpty() || values.get(values.size() - 1) != max) values.add(max);
         return values;
     }

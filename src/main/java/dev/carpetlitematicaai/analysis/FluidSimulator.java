@@ -94,15 +94,19 @@ public final class FluidSimulator {
             }
 
             BlockPos below = cell.pos.below();
-            boolean belowOpen = isOpen(level, below, fluid);
-            if (belowOpen) {
-                if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
-                        blockerPositions, waterPlantPositions, targetScope)) {
-                    enqueue(below, 0, true, strength, queue);
+            if (below.getY() >= level.getMinY()) {
+                boolean belowOpen = isOpen(level, below, fluid);
+                if (belowOpen) {
+                    if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
+                            blockerPositions, waterPlantPositions, targetScope)) {
+                        enqueue(below, 0, true, strength, queue);
+                    }
+                    // 实测 1.21.11：源方块即使下方悬空也会向四周流一格，所以源继续做水平展开；
+                    // 普通流动水在悬空处只向下落，避免模拟出原版不存在的“空中水毯”。
+                    if (!cell.source) continue;
                 }
-                // 实测 1.21.11：源方块即使下方悬空也会向四周流一格，所以源继续做水平展开；
-                // 普通流动水在悬空处只向下落，避免模拟出原版不存在的“空中水毯”。
-                if (!cell.source) continue;
+            } else if (!cell.source) {
+                continue;
             }
 
             if (cell.horizontal >= maxSpread) continue;
@@ -139,10 +143,11 @@ public final class FluidSimulator {
     }
 
     private static boolean isOpen(ServerLevel level, BlockPos pos, Fluid fluid) {
+        if (!level.isLoaded(pos)) return true;
         BlockState state = level.getBlockState(pos);
         if (sameFluid(fluid, state.getFluidState())) return false;
         if (state.isAir() || state.canBeReplaced(fluid)) return true;
-        return isFragile(state);
+        return isFragile(state, fluid);
     }
 
     private static boolean canEnter(ServerLevel level, BlockPos pos, Fluid fluid, LitematicSchematic schematic,
@@ -160,7 +165,7 @@ public final class FluidSimulator {
 
         boolean currentPassable = current.isAir() || current.canBeReplaced(fluid)
                 || sameFluid(fluid, currentFluid);
-        boolean currentFragile = isFragile(current);
+        boolean currentFragile = isFragile(current, fluid);
         if (!currentPassable && !currentFragile) return false;
 
         BlockTarget planned = plannedAt(schematic, anchor, pos);
@@ -194,9 +199,10 @@ public final class FluidSimulator {
             hazards.putIfAbsent(pos, "计划中的方块 " + planned.blockId() + " 无法识别，不能安全判断围堵");
             return true;
         }
-        if (isFragile(planned.state())) {
+        if (isFragile(planned.state(), fluid)) {
             fragiles[0]++;
             hazards.putIfAbsent(pos, "会冲毁计划中的易碎设施 " + planned.blockId());
+            return true;
         }
         // 计划里这里是固体/水logged 方块，但当前还没就位（或已被破坏）：需要先补围堵
         blockers[0]++;
@@ -211,16 +217,23 @@ public final class FluidSimulator {
     }
 
     public static boolean isFragile(BlockState state) {
+        return isFragile(state, null);
+    }
+
+    public static boolean isFragile(BlockState state, Fluid fluid) {
         if (state.isAir()) return false;
-        if (state.is(BlockTags.RAILS) || state.is(BlockTags.CROPS) || state.is(BlockTags.FLOWERS)
+        boolean isWater = fluid != null && fluid.isSame(Fluids.WATER);
+        if (state.is(BlockTags.CROPS) || state.is(BlockTags.FLOWERS)
                 || state.is(BlockTags.SMALL_FLOWERS) || state.is(BlockTags.SAPLINGS)) {
             return true;
         }
+        if (!isWater && state.is(BlockTags.RAILS)) return true;
         String id = ItemResolver.blockId(state.getBlock());
         if (id.startsWith("minecraft:potted_") || id.equals("minecraft:flower_pot")) return true;
-        if (id.endsWith("_button") || id.endsWith("_pressure_plate")) return true;
+        if (id.endsWith("_button")) return true;
+        if (!isWater && id.endsWith("_pressure_plate")) return true;
         if (id.contains("torch")) return true;
-        if (id.endsWith("_rail") || id.equals("minecraft:rail")) return true;
+        if (!isWater && (id.endsWith("_rail") || id.equals("minecraft:rail"))) return true;
         return switch (id) {
             case "minecraft:redstone_wire", "minecraft:repeater", "minecraft:comparator",
                  "minecraft:lever", "minecraft:tripwire", "minecraft:tripwire_hook",

@@ -152,7 +152,8 @@ public final class ScaffoldReservationManager {
 
     public boolean canTeardown(String owner, int x, int z, long now) {
         Reservation r = get(x, z, now);
-        if (r == null || !r.owner.equals(owner)) return false;
+        if (r == null) return true;
+        if (!r.owner.equals(owner)) return false;
         for (String user : r.activeUsers) {
             if (!user.equals(owner)) return false;
         }

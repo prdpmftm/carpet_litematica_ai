@@ -248,6 +248,7 @@ public final class ServerNavigator {
             }
             index++;
             if (index >= path.size()) {
+                repathCooldown = 0;
                 if (!recompute(level, goal, mode)) {
                     return lastRecomputeBudgetLimited ? Status.WAITING : Status.NO_PATH;
                 }
@@ -342,7 +343,8 @@ public final class ServerNavigator {
                 || !level.getBlockState(next.below()).isCollisionShapeFullBlock(level, next.below());
         boolean nearDeepDrop = ServerPathfinder.isNearDeepDrop(level, feet)
                 || ServerPathfinder.isNearDeepDrop(level, next);
-        boolean onScaffold = ServerPathfinder.isScaffoldingStand(level, feet);
+        boolean onScaffold = ServerPathfinder.isScaffoldingStand(level, feet)
+                || ServerPathfinder.isScaffoldingStand(level, next);
         // 临近虚空/深坑边缘且同层行走（非脚手架、非起跳）时开启原版潜行防坠落，物理杜绝滑落虚空
         boolean edgeSneak = nearDeepDrop && !onScaffold && !needsJump && !needsParkourJump
                 && next.getY() == feetY;
@@ -372,7 +374,6 @@ public final class ServerNavigator {
             previous = path.get(exitIndex);
             exitIndex++;
         }
-        if (exitIndex >= path.size()) return false;
         scaffoldDescentActive = true;
         scaffoldAligned = false;
         scaffoldDescentStartIndex = index;
@@ -397,6 +398,9 @@ public final class ServerNavigator {
             return Status.WAITING;
         }
         scaffoldDescentTicks++;
+        if (scaffoldDescentTicks > SCAFFOLD_DESCENT_TIMEOUT) {
+            return failScaffoldDescent("脚手架下降超时");
+        }
         BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
         double centerX = scaffoldColumnX + 0.5;
         double centerZ = scaffoldColumnZ + 0.5;
@@ -419,25 +423,25 @@ public final class ServerNavigator {
             scaffoldAligned = true;
         }
 
-        if (scaffoldDescentTicks > SCAFFOLD_DESCENT_TIMEOUT) {
-            return failScaffoldDescent("脚手架下降超时");
-        }
-        if (player.getY() <= scaffoldDescentTargetY + 0.08) {
-            int exitIndex = scaffoldDescentExitIndex;
-            stopScaffoldDescent();
-            scaffoldExitRequired = true;
-            index = exitIndex;
-            if (exitIndex < path.size()) {
-                BlockPos exit = path.get(exitIndex);
-                actionPack.lookAt(new Vec3(exit.getX() + 0.5, exit.getY() + 1.0, exit.getZ() + 0.5));
-                actionPack.setForward(1.0f);
-                actionPack.setStrafing(0.0f);
-                actionPack.setSprinting(true);
-            }
-            return Status.MOVING;
-        }
         if (player.getY() < scaffoldDescentTargetY - 0.25) {
             return failScaffoldDescent("脚手架下降越过目标层");
+        }
+        if (player.getY() <= scaffoldDescentTargetY + 0.18) {
+            int exitIndex = scaffoldDescentExitIndex;
+            stopScaffoldDescent();
+            if (exitIndex < path.size()) {
+                scaffoldExitRequired = true;
+                index = exitIndex;
+                BlockPos exit = path.get(exitIndex);
+                actionPack.lookAt(new Vec3(exit.getX() + 0.5, exit.getY() + 1.0, exit.getZ() + 0.5));
+                actionPack.setForward(0.8f);
+                actionPack.setStrafing(0.0f);
+                actionPack.setSprinting(false);
+            } else {
+                index = path.size();
+                actionPack.stopMovement();
+            }
+            return Status.MOVING;
         }
         if (!ServerPathfinder.isScaffoldingStand(level, feet)) {
             return failScaffoldDescent("脚手架下降偏离柱体");
@@ -458,7 +462,13 @@ public final class ServerNavigator {
         index = 0;
         plannedGoal = null;
         plannedMode = null;
-        repathCooldown = 0;
+        stuckRepaths++;
+        if (stuckRepaths > MAX_STUCK_REPATHS) {
+            stop();
+            lastFailureReason = reason;
+            return Status.NO_PATH;
+        }
+        repathCooldown = 5;
         failedPathCooldown = 0;
         return Status.WAITING;
     }
@@ -517,6 +527,9 @@ public final class ServerNavigator {
         double dz = player.getZ() - centerZ;
         double horizontalSq = dx * dx + dz * dz;
 
+        if (scaffoldAscentTicks > SCAFFOLD_DESCENT_TIMEOUT) {
+            return failScaffoldAscent("脚手架上升超时");
+        }
         if (!scaffoldAscentAligned) {
             if (!ServerPathfinder.isStandable(level, feet)) {
                 return failScaffoldAscent("脚手架上升前站位不可站立");
@@ -533,9 +546,6 @@ public final class ServerNavigator {
             scaffoldAscentAligned = true;
         }
 
-        if (scaffoldAscentTicks > SCAFFOLD_DESCENT_TIMEOUT) {
-            return failScaffoldAscent("脚手架上升超时");
-        }
         // 已被挤出脚手架柱或脚下已非脚手架时立即终止上升，避免在地面原地乱跳
         if (horizontalSq > 1.2 * 1.2 || !ServerPathfinder.isScaffoldingStand(level, feet)) {
             return failScaffoldAscent("脚手架上升偏离柱体");
@@ -619,14 +629,7 @@ public final class ServerNavigator {
         actionPack.lookAt(new Vec3(exit.getX() + 0.5, exit.getY() + 1.0, exit.getZ() + 0.5));
         actionPack.setForward(jumping ? 0.6f : 0.8f);
         if (scaffoldExitTicks > 120) {
-            scaffoldExitRequired = false;
-            scaffoldExitFromAscent = false;
-            stopContinuousJump();
-            actionPack.stopMovement();
-            path = List.of();
-            index = 0;
-            lastFailureReason = "脚手架顶部出口受阻";
-            return Status.WAITING;
+            return failScaffoldAscent("脚手架顶部出口受阻");
         }
         return Status.MOVING;
     }
@@ -639,7 +642,13 @@ public final class ServerNavigator {
         index = 0;
         plannedGoal = null;
         plannedMode = null;
-        repathCooldown = 0;
+        stuckRepaths++;
+        if (stuckRepaths > MAX_STUCK_REPATHS) {
+            stop();
+            lastFailureReason = reason;
+            return Status.NO_PATH;
+        }
+        repathCooldown = 5;
         failedPathCooldown = 0;
         return Status.WAITING;
     }

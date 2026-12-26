@@ -36,6 +36,7 @@ public final class PrinterQuickScreen extends Screen {
     private static final int SCHEMATICS_PER_PAGE = 6;
 
     private static Tab activeTab = Tab.TASK;
+    private static boolean fakeplayerInitialized = false;
     private static String lastFakeplayer = "Builder";
     private static String lastSchematic = "";
     private static String lastHost = "";
@@ -48,7 +49,11 @@ public final class PrinterQuickScreen extends Screen {
     private EditBox searchBox;
     private List<String> onlinePlayers = List.of();
     private List<String> allSchematics = List.of();
+    private boolean schematicsLoaded = false;
+    private boolean restoreSearchFocus = false;
+    private int schematicsPerPage = SCHEMATICS_PER_PAGE;
     private int schematicPage = 0;
+    private int schematicPageBarY = 0;
     private String feedback = "提示：点击任意按钮将自动发送对应指令";
 
     private int panelLeft;
@@ -68,17 +73,22 @@ public final class PrinterQuickScreen extends Screen {
     @Override
     protected void init() {
         refreshOnlinePlayers();
-        refreshSchematics();
-
-        // 若仍是默认值且当前有在线假人，自动预选第一个在线假人方便快捷操作
-        if (("Builder".equals(lastFakeplayer) || lastFakeplayer.isEmpty()) && !onlinePlayers.isEmpty()) {
-            lastFakeplayer = onlinePlayers.get(0);
+        if (!schematicsLoaded) {
+            refreshSchematics();
+            schematicsLoaded = true;
         }
 
-        this.panelWidth = Math.min(412, this.width - 16);
-        this.panelHeight = 248;
-        this.panelLeft = (this.width - panelWidth) / 2;
-        this.panelTop = Math.max(10, (this.height - panelHeight) / 2);
+        // 仅在首次打开或假人名为空时自动预选第一个在线假人，不覆盖用户手动选中的 "Builder"
+        if ((!fakeplayerInitialized || lastFakeplayer.isEmpty()) && !onlinePlayers.isEmpty()) {
+            lastFakeplayer = onlinePlayers.get(0);
+        }
+        fakeplayerInitialized = true;
+
+        this.panelWidth = Math.max(240, Math.min(412, this.width - 16));
+        this.panelHeight = Math.min(248, Math.max(206, this.height - 8));
+        this.panelLeft = Math.max(0, (this.width - panelWidth) / 2);
+        this.panelTop = Math.max(0, (this.height - panelHeight) / 2);
+        this.schematicsPerPage = Math.max(3, Math.min(SCHEMATICS_PER_PAGE, (this.panelHeight - 128) / 20));
 
         int x = panelLeft + 10;
         int innerW = panelWidth - 20;
@@ -122,7 +132,7 @@ public final class PrinterQuickScreen extends Screen {
         int nameBoxW = 68;
         int loadBtnW = 48;
         int leftBlockW = arrowW + nameBoxW + arrowW;
-        int fileBoxW = innerW - leftBlockW - gap * 2 - arrowW * 2 - loadBtnW;
+        int fileBoxW = Math.max(32, innerW - leftBlockW - gap * 2 - arrowW * 2 - loadBtnW);
 
         addRenderableWidget(Button.builder(Component.literal("◀"), b -> cycleFakeplayer(-1))
                 .bounds(x, y, arrowW, 18).build());
@@ -236,10 +246,16 @@ public final class PrinterQuickScreen extends Screen {
             if (!v.equals(lastSearch)) {
                 lastSearch = v;
                 schematicPage = 0;
+                restoreSearchFocus = true;
                 rebuildWidgets();
             }
         });
         addRenderableWidget(searchBox);
+        if (restoreSearchFocus) {
+            restoreSearchFocus = false;
+            setFocused(searchBox);
+            searchBox.setFocused(true);
+        }
 
         addRenderableWidget(Button.builder(Component.literal("刷新"), b -> {
             refreshSchematics();
@@ -253,15 +269,15 @@ public final class PrinterQuickScreen extends Screen {
 
         // 投影文件分页列表（仿 Litematica 列表行：左侧点击选中，右侧直接加载）
         List<String> filtered = filteredSchematics();
-        int totalPages = Math.max(1, (filtered.size() + SCHEMATICS_PER_PAGE - 1) / SCHEMATICS_PER_PAGE);
+        int totalPages = Math.max(1, (filtered.size() + schematicsPerPage - 1) / schematicsPerPage);
         if (schematicPage >= totalPages) schematicPage = totalPages - 1;
         if (schematicPage < 0) schematicPage = 0;
 
         int listY = y + 22;
         int loadW = 46;
         int itemW = innerW - loadW - gap;
-        int start = schematicPage * SCHEMATICS_PER_PAGE;
-        int end = Math.min(filtered.size(), start + SCHEMATICS_PER_PAGE);
+        int start = schematicPage * schematicsPerPage;
+        int end = Math.min(filtered.size(), start + schematicsPerPage);
         for (int i = start; i < end; i++) {
             String file = filtered.get(i);
             boolean selected = file.equals(lastSchematic);
@@ -282,7 +298,8 @@ public final class PrinterQuickScreen extends Screen {
         }
 
         // 分页栏
-        int pageY = listY + SCHEMATICS_PER_PAGE * 20 + 2;
+        int pageY = listY + schematicsPerPage * 20 + 2;
+        schematicPageBarY = pageY;
         int pageBtnW = 58;
         Button prevBtn = Button.builder(Component.literal("上一页"), b -> {
             if (schematicPage > 0) {
@@ -406,9 +423,9 @@ public final class PrinterQuickScreen extends Screen {
             graphics.drawString(this.font, Component.literal(onlineTip), panelLeft + 10, panelTop + 95, 0xFF8ECAE6);
         } else if (activeTab == Tab.SCHEMATICS) {
             List<String> filtered = filteredSchematics();
-            int totalPages = Math.max(1, (filtered.size() + SCHEMATICS_PER_PAGE - 1) / SCHEMATICS_PER_PAGE);
+            int totalPages = Math.max(1, (filtered.size() + schematicsPerPage - 1) / schematicsPerPage);
             String pageText = "第 " + (schematicPage + 1) + "/" + totalPages + " 页（共 " + filtered.size() + " 个）";
-            graphics.drawString(this.font, Component.literal(pageText), panelLeft + 136, panelTop + 199, 0xFFB8C4D4);
+            graphics.drawString(this.font, Component.literal(pageText), panelLeft + 136, schematicPageBarY + 5, 0xFFB8C4D4);
             if (filtered.isEmpty()) {
                 graphics.drawCenteredString(this.font,
                         Component.literal("本地 schematics/ 目录暂无匹配 .litematic，可点右上「服务端列表」"),

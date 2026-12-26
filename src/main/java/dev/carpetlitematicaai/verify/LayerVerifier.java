@@ -168,6 +168,16 @@ public final class LayerVerifier {
 
     private static boolean isSoftProperty(BlockState state, String name) {
         if (RailSupport.isRail(state) && "shape".equals(name)) return false;
+        // 半砖的 type（bottom/top/double）决定了位置和用量，不是动态软属性
+        if ("type".equals(name) && state.getBlock() instanceof net.minecraft.world.level.block.SlabBlock) return false;
+        // 藤蔓、多面贴附方块（发光地衣/幽匿脉络等）和巨型蘑菇的朝向面由放置本身决定，不是邻居动态属性
+        if ((state.getBlock() instanceof net.minecraft.world.level.block.VineBlock
+                || state.getBlock() instanceof net.minecraft.world.level.block.MultifaceBlock
+                || state.getBlock() instanceof net.minecraft.world.level.block.HugeMushroomBlock)
+                && ("north".equals(name) || "south".equals(name) || "east".equals(name)
+                || "west".equals(name) || "up".equals(name) || "down".equals(name))) {
+            return false;
+        }
         // 投影明确要求含水的方块：干放状态不是“动态 SOFT”，必须执行水化步骤。
         if ("waterlogged".equals(name) && FluidTargets.isWaterloggedTarget(state)) return false;
         if ("attached".equals(name)

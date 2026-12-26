@@ -323,14 +323,22 @@ public final class PrinterJob {
         return player != null && player.isAlive();
     }
 
-    /** 供协作层屏障使用的跨层/暂时等待集合；权限、占用其他假人的等待必须继续阻塞屏障。 */
+    /** 供协作层屏障使用的跨层/暂时等待集合；其他玩家/假人占用或非流体权限关闭仍阻塞屏障。 */
     public Set<BlockPos> collabBarrierSkips() {
-        Set<BlockPos> result = new LinkedHashSet<>();
+        Set<BlockPos> result = new LinkedHashSet<>(hardBlocked.keySet());
         for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
             WaitInfo info = entry.getValue();
-            if (info.kind() != WaitKind.SOFT) continue;
+            if (info.kind() == WaitKind.DEFERRED_REACH) {
+                result.add(entry.getKey());
+                continue;
+            }
+            if (info.kind() != WaitKind.SOFT) {
+                if (info.skippable()) result.add(entry.getKey());
+                continue;
+            }
             String message = info.message();
-            if (message.contains("权限") || message.contains("其他玩家")
+            if ((message.contains("权限") && !message.contains("fakeplayerPrinterAllowFluid"))
+                    || message.contains("其他玩家")
                     || message.contains("其他假人") || message.contains("协作")) continue;
             result.add(entry.getKey());
         }
@@ -520,7 +528,10 @@ public final class PrinterJob {
         if (state != State.RUNNING) return false;
         state = State.PAUSED;
         stopNavigation();
-        if (collab != null) collab.releaseAllTargets(this);
+        if (collab != null) {
+            collab.releaseAllTargets(this);
+            activeTarget = null;
+        }
         return true;
     }
 
@@ -575,6 +586,7 @@ public final class PrinterJob {
     }
 
     public void onSupplyChanged() {
+        this.restockSupply = null;
         this.restockRetryAfter = 0;
         this.restockNotice = "";
     }
@@ -642,7 +654,7 @@ public final class PrinterJob {
         ServerPathfinder.setSoftObstacles(collab == null ? Set.of() : collab.softObstacles(this));
         tickCollab(fake);
 
-        if (activeTarget == null && scaffolds.isTearingDown()) {
+        if (activeTarget == null && scaffolds.hasPlan() && !scaffolds.isReady()) {
             scaffolds.tick(level, player, navigator);
             return;
         }
@@ -1015,15 +1027,24 @@ public final class PrinterJob {
         }
 
         if (candidates.isEmpty()) {
+            if (!negativeReach.isEmpty()) {
+                negativeReach.clear();
+                nextSelectionScanTick = tickCount + 1;
+                return false;
+            }
             nextSelectionScanTick = tickCount + 5;
             if (reusingScaffold) {
                 if (scaffolds.isAccessTower()) {
-                    // 接入塔是多层施工的升降通道，不能在玩家下楼前当作普通外侧作业塔回收。
-                    if (finalizing) {
+                    // 接入塔是多层施工的升降通道；非分层模式或收尾阶段必须回收，避免与 finalizing 互锁。
+                    if (finalizing || !order.usesLayers()) {
                         scaffoldRetainedForNextLayer = false;
                         requestScaffoldTeardown();
                     } else {
                         scaffoldRetainedForNextLayer = true;
+                    }
+                    if (restockSuggestion != null && PrinterSettings.allowRestock()
+                            && SupplyPointManager.hasPoints(playerName) && tickCount >= restockRetryAfter) {
+                        startRestock(restockSuggestion);
                     }
                     return false;
                 }
@@ -1374,12 +1395,16 @@ public final class PrinterJob {
      */
     private void processRailChecks(ServerPlayer player) {
         if (railCheckDue.isEmpty()) return;
+        List<BlockPos> due = new ArrayList<>();
         Iterator<Map.Entry<BlockPos, Integer>> iterator = railCheckDue.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<BlockPos, Integer> entry = iterator.next();
-            if (entry.getValue() > tickCount) continue;
-            BlockPos rel = entry.getKey();
-            iterator.remove();
+            if (entry.getValue() <= tickCount) {
+                due.add(entry.getKey());
+                iterator.remove();
+            }
+        }
+        for (BlockPos rel : due) {
             BlockTarget target = schematic.targets().get(rel);
             if (target == null || target.state() == null || !RailSupport.isRail(target.state())) continue;
             BlockPos world = schematic.toWorld(anchor, target);
@@ -2017,7 +2042,12 @@ public final class PrinterJob {
         BlockState expected = target.state();
         if (expected == null) return "方块无法识别";
         BlockState actual = level.getBlockState(world);
-        if (actual != FluidTargets.dryState(expected)) {
+        BlockState dry = FluidTargets.dryState(expected);
+        boolean dryMatch = actual == dry
+                || (actual.getBlock() == expected.getBlock()
+                && !FluidTargets.isWaterloggedTarget(actual)
+                && LayerVerifier.onlySoftPropertiesDiffer(dry, actual));
+        if (!dryMatch) {
             return "含水方块已不处于干放状态";
         }
         if (PlayerOccupancy.otherPlayerInBlock(level, world, player, false)) {
@@ -2025,6 +2055,10 @@ public final class PrinterJob {
         }
         if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
             return "服务器拒绝水化该方块";
+        }
+        var placedFluid = level.getFluidState(world).getType();
+        if (!placedFluid.isSame(net.minecraft.world.level.material.Fluids.EMPTY)) {
+            level.scheduleTick(world, placedFluid, placedFluid.getTickDelay(level));
         }
         markWorldChanged(world);
         if (!player.isCreative()) {
@@ -2205,6 +2239,12 @@ public final class PrinterJob {
             return;
         }
         if (restockSupply == null) {
+            for (SupplyPointManager.SupplyPoint sp : SupplyPointManager.points(playerName)) {
+                if (!level.isLoaded(sp.pos())) {
+                    ensureChunk(sp.pos());
+                    return;
+                }
+            }
             SupplyPointManager.BestSupply best = SupplyPointManager.findBest(level, player, playerName, item);
             if (best == null) {
                 restockItem = null;
@@ -2451,11 +2491,8 @@ public final class PrinterJob {
             }
         }
         if (scaffolds.hasPlan()) {
-            if (scaffolds.isTearingDown()) {
-                scaffolds.tick(level, player, navigator);
-                return;
-            }
             if (!scaffolds.isReady()) {
+                scaffolds.tick(level, player, navigator);
                 return;
             }
             if (finalizing) {
@@ -2637,6 +2674,15 @@ public final class PrinterJob {
         }
 
         if (!hard.isEmpty()) {
+            if (collab != null) {
+                for (PrinterJob member : collab.members().values()) {
+                    if (member != this && member.state() == State.RUNNING
+                            && (member.activeTarget() != null || member.restockItem != null)) {
+                        verifyAfterTick = tickCount + 10;
+                        return;
+                    }
+                }
+            }
             finalIdleTicks += 5;
             if (finalIdleTicks >= 40) {
                 Mismatch first = hard.get(0);
@@ -2707,16 +2753,12 @@ public final class PrinterJob {
     }
 
     /**
-     * LAYER_ASC 允许跳过暂时性 HARD 等待，继续处理其它目标；权限关闭等需要用户操作
-     * 的等待仍然会暂停任务。
+     * LAYER_ASC 允许跳过 SOFT / DEFERRED_REACH 以及明确标记为稍后回填的等待；
+     * 缺料、区块未加载、权限关闭等 HARD 等待必须阻塞当前层推进，避免直接跳层封顶。
      */
     private static boolean isSkippable(WaitKind kind, String message) {
         if (kind == WaitKind.SOFT || kind == WaitKind.DEFERRED_REACH) return true;
-        return !(message.contains("权限关闭")
-                || message.contains("无法破坏")
-                || message.contains("服务器拒绝")
-                || message.contains("阻塞")
-                || message.contains("目标反复失败"));
+        return message != null && message.contains("已跳过，稍后回填");
     }
 
     private void clearWait(BlockPos rel) {

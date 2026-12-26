@@ -59,7 +59,7 @@ public final class ScaffoldManager {
     private int baseY;
     private int topBlockY;
     private int buildY;
-    private int currentTopY = -1;
+    private int currentTopY = Integer.MIN_VALUE;
     private boolean jumpIssued;
     private boolean awaitingLanding;
     private int jumpRetries;
@@ -338,8 +338,8 @@ public final class ScaffoldManager {
         this.towerX = base.getX();
         this.towerZ = base.getZ();
         this.baseY = base.getY();
-        this.topBlockY = -1;
-        this.currentTopY = -1;
+        this.topBlockY = Integer.MIN_VALUE;
+        this.currentTopY = Integer.MIN_VALUE;
         this.phase = Phase.BUILDING;
         this.error = null;
         this.phaseTicks = 0;
@@ -372,7 +372,13 @@ public final class ScaffoldManager {
             return null;
         }
         if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(start)) || forbidden.test(start)) return null;
-        if (ServerPathfinder.isHazardBlock(level.getBlockState(start.below()))) return null;
+        BlockState startBelow = level.getBlockState(start.below());
+        if (ServerPathfinder.isHazardBlock(startBelow)) return null;
+        if (!startBelow.isFaceSturdy(level, start.below(), net.minecraft.core.Direction.UP)
+                && !startBelow.is(Blocks.SCAFFOLDING)
+                && !ScaffoldSupport.isFullSnowSupport(startBelow)) {
+            return null;
+        }
         supports.add(start.immutable());
         int scaffoldRun = 1;
         BlockPos current = firstWalk.immutable();
@@ -403,9 +409,17 @@ public final class ScaffoldManager {
                 BlockState supportState = level.getBlockState(support);
                 if (!ScaffoldSupport.isScaffoldCellReady(supportState)) return null;
                 if (forbidden.test(support)) return null;
-                if (ServerPathfinder.isHazardBlock(level.getBlockState(support.below()))) return null;
+                BlockState underSupport = level.getBlockState(support.below());
+                if (ServerPathfinder.isHazardBlock(underSupport)) return null;
+                boolean supportedBelow = underSupport.isFaceSturdy(level, support.below(), net.minecraft.core.Direction.UP)
+                        || underSupport.is(Blocks.SCAFFOLDING)
+                        || ScaffoldSupport.isFullSnowSupport(underSupport);
+                BlockPos prevSupport = current.below();
+                boolean chainedToScaffold = supports.contains(prevSupport)
+                        || level.getBlockState(prevSupport).is(Blocks.SCAFFOLDING);
+                if (!supportedBelow && !chainedToScaffold) return null;
                 supports.add(support.immutable());
-                scaffoldRun++;
+                scaffoldRun = supportedBelow ? 1 : (scaffoldRun + 1);
                 // 原版脚手架横向链最多从锚点延伸 6 格（共 7 格）；更长的桥会中途断裂。
                 if (scaffoldRun > 7) return null;
             } else {
@@ -420,16 +434,19 @@ public final class ScaffoldManager {
     /** 每 tick 推进搭/拆脚手架。只在 {@link #hasPlan()} 时调用。 */
     public void tick(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (phase == Phase.IDLE) return;
-        if (collab != null && !reservedColumns.isEmpty()
+        if (phase != Phase.TEARING_DOWN
+                && collab != null && !reservedColumns.isEmpty()
                 && !collab.ownsAllScaffolds(ownerName, reservedColumns)) {
+            if (navigator != null) navigator.stop();
             fail("脚手架柱租约失效或被其他假人接管");
             return;
         }
         if (navigator != null
                 && (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
                 || navigator.isScaffoldingExitRequired())
-                && phase != Phase.READY) {
-            // 下降是当前脚手架柱的正当用途，拆/搭动作让位给 Navigator。
+                && phase == Phase.BUILDING
+                && mode == Mode.TOWER) {
+            // 仅在塔体起跳搭高时让位给 Navigator 的外部上下柱动作；TO_BASE/桥接/拆除由本类自己驱动 Navigator。
             return;
         }
         lastGameTime = level.getGameTime();
@@ -462,21 +479,26 @@ public final class ScaffoldManager {
      */
     public boolean retargetOrExtend(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
                                     BlockPos targetWorld) {
-        if (phase != Phase.READY || base == null) return false;
+        if (phase != Phase.READY || mode != Mode.TOWER || base == null) return false;
         long now = level.getGameTime();
         int requiredTop = targetWorld.getY() - 2;
         if (requiredTop <= topBlockY) {
             retarget(targetWorld, now);
             return true;
         }
-        if (!isPlayerOnTower(player)) return false;
-        if (Math.abs(targetWorld.getX() - towerX) > 3 || Math.abs(targetWorld.getZ() - towerZ) > 3) {
-            return false;
-        }
-        if (requiredTop - baseY + 1 > MAX_TOWER_HEIGHT) return false;
+        if (!feetCell(player).equals(baseAt(currentTopY + 1))) return false;
         int dx = targetWorld.getX() - towerX;
         int dz = targetWorld.getZ() - towerZ;
-        if (dx * dx + dz * dz > 9) return false;
+        if ((dx == 0 && dz == 0) || dx * dx + dz * dz > 9) return false;
+        if (requiredTop - baseY + 1 > MAX_TOWER_HEIGHT) return false;
+        int needed = requiredTop - currentTopY;
+        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) return false;
+        for (int y = currentTopY + 1; y <= requiredTop; y++) {
+            if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(baseAt(y)))) return false;
+        }
+        for (int y = requiredTop + 1; y <= requiredTop + 3; y++) {
+            if (!level.getBlockState(baseAt(y)).isAir()) return false;
+        }
         this.target = targetWorld.immutable();
         this.topBlockY = requiredTop;
         this.buildY = currentTopY + 1;
@@ -494,7 +516,7 @@ public final class ScaffoldManager {
     }
 
     public boolean isPlayerOnTower(ServerPlayer player) {
-        if (player == null || base == null || currentTopY < baseY) return false;
+        if (player == null || mode != Mode.TOWER || base == null || currentTopY < baseY) return false;
         BlockPos feet = feetCell(player);
         return feet.getX() == towerX && feet.getZ() == towerZ
                 && feet.getY() >= baseY && feet.getY() <= currentTopY + 1;
@@ -506,7 +528,8 @@ public final class ScaffoldManager {
      */
     public boolean extendTowerForAccess(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
                                         BlockPos targetWorld, BlockPos accessFeet) {
-        if (phase != Phase.READY || base == null || accessFeet == null || !isPlayerOnTower(player)) return false;
+        if (phase != Phase.READY || mode != Mode.TOWER || base == null || accessFeet == null
+                || !feetCell(player).equals(baseAt(currentTopY + 1))) return false;
         if (Math.abs(accessFeet.getX() - towerX) + Math.abs(accessFeet.getZ() - towerZ) != 1) return false;
         int requiredTop = accessFeet.getY() - 1;
         if (requiredTop <= topBlockY) {
@@ -514,10 +537,14 @@ public final class ScaffoldManager {
             return true;
         }
         if (requiredTop - baseY + 1 > MAX_TOWER_HEIGHT) return false;
+        int needed = requiredTop - currentTopY;
+        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) return false;
         for (int y = currentTopY + 1; y <= requiredTop; y++) {
             if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(baseAt(y)))) return false;
         }
-        if (!level.getBlockState(baseAt(requiredTop).above()).isAir()) return false;
+        for (int y = requiredTop + 1; y <= requiredTop + 3; y++) {
+            if (!level.getBlockState(baseAt(y)).isAir()) return false;
+        }
         long now = level.getGameTime();
         this.target = targetWorld.immutable();
         this.topBlockY = requiredTop;
@@ -538,6 +565,7 @@ public final class ScaffoldManager {
 
     private void tickBridgeBuilding(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (phaseTicks > BASE_TIMEOUT) {
+            if (navigator != null) navigator.stop();
             fail("搭桥超时");
             return;
         }
@@ -711,10 +739,12 @@ public final class ScaffoldManager {
 
     private void tickToBase(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (!PrinterSettings.allowMove()) {
+            if (navigator != null) navigator.stop();
             fail("移动权限关闭，无法走到脚手架基座");
             return;
         }
         if (phaseTicks > BASE_TIMEOUT) {
+            if (navigator != null) navigator.stop();
             fail("去脚手架基座超时");
             return;
         }
@@ -765,6 +795,7 @@ public final class ScaffoldManager {
                 if (!navigator.centerOnColumn(level, towerX, towerZ)) {
                     centerTicks++;
                     if (centerTicks > CENTER_TOTAL_TIMEOUT) {
+                        navigator.stop();
                         fail("脚手架基座居中对齐超时");
                     }
                     return;
@@ -878,6 +909,8 @@ public final class ScaffoldManager {
         // 等假人落到下一层（或地面）再进行下一次拆除
         if (!player.onGround()) {
             if (phaseTicks > TEARDOWN_TIMEOUT) {
+                if (navigator != null) navigator.stop();
+                failedThisTower = true;
                 error = "拆除脚手架时等待落地超时";
                 finishTeardown();
             }
@@ -904,6 +937,8 @@ public final class ScaffoldManager {
         if (PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pos, player)
                 || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
             if (phaseTicks > TEARDOWN_TIMEOUT) {
+                if (navigator != null) navigator.stop();
+                failedThisTower = true;
                 error = "其他玩家占用脚手架柱，暂缓拆除";
                 finishTeardown();
             }
@@ -911,6 +946,8 @@ public final class ScaffoldManager {
         }
         if (collab != null && !collab.canTeardownScaffold(ownerName, pos.getX(), pos.getZ())) {
             if (phaseTicks > TEARDOWN_TIMEOUT) {
+                if (navigator != null) navigator.stop();
+                failedThisTower = true;
                 error = "其他假人仍在使用脚手架柱，暂缓拆除";
                 finishTeardown();
             }
@@ -928,6 +965,8 @@ public final class ScaffoldManager {
                     navigator.tickToCell(level, pos.above());
                 }
                 if (phaseTicks > HOPPER_ALIGN_TIMEOUT) {
+                    if (navigator != null) navigator.stop();
+                    failedThisTower = true;
                     error = "漏斗附近拆除脚手架时假人未能紧贴脚手架";
                     finishTeardown();
                 }
@@ -935,6 +974,8 @@ public final class ScaffoldManager {
             }
             if (!player.isCreative() && !MaterialHelper.canAccept(player, new ItemStack(Items.SCAFFOLDING))) {
                 if (phaseTicks > TEARDOWN_TIMEOUT) {
+                    if (navigator != null) navigator.stop();
+                    failedThisTower = true;
                     error = "漏斗附近拆除脚手架时背包已满";
                     finishTeardown();
                 }
@@ -944,12 +985,13 @@ public final class ScaffoldManager {
 
         // 永远先移除、再直接把物品塞进背包；不生成 ItemEntity，漏斗/漏斗矿车无法吸附
         if (!level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
+            if (navigator != null) navigator.stop();
+            failedThisTower = true;
             error = "服务器拒绝移除脚手架：" + pos.toShortString();
             finishTeardown();
             return;
         }
         blockChangeListener.accept(pos);
-        tracker.onScaffoldRemoved(base, pos, level.getGameTime());
         if (!player.isCreative()) {
             ItemStack stack = new ItemStack(Items.SCAFFOLDING);
             if (MaterialHelper.capacityFor(player, stack) > 0) {
@@ -957,12 +999,13 @@ public final class ScaffoldManager {
             } else if (!nearHopper) {
                 player.drop(stack, false);
             } else {
-                // 极端情况：放在背包里的空间在两步之间消失。把脚手架放回原位，等下一 tick
+                // 极端情况：放在背包里的空间在两步之间消失。把脚手架放回原位，等下一 tick（保持 tracker 登记状态）
                 level.setBlock(pos, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL);
                 blockChangeListener.accept(pos);
                 return;
             }
         }
+        tracker.onScaffoldRemoved(base, pos, level.getGameTime());
         currentTopY--;
         phaseTicks = 0;
         cooldown = nearHopper ? 2 : 0;
@@ -978,6 +1021,9 @@ public final class ScaffoldManager {
         }
         phase = Phase.IDLE;
         mode = Mode.TOWER;
+        base = null;
+        currentTopY = Integer.MIN_VALUE;
+        topBlockY = Integer.MIN_VALUE;
         jumpIssued = false;
         awaitingLanding = false;
         jumpRetries = 0;
@@ -993,7 +1039,7 @@ public final class ScaffoldManager {
     }
 
     private boolean hasScaffoldBlocks() {
-        return mode == Mode.BRIDGE ? !bridgeSupports.isEmpty() : currentTopY >= baseY;
+        return mode == Mode.BRIDGE ? !bridgeSupports.isEmpty() : (base != null && currentTopY >= baseY);
     }
 
     /** 外部要求拆除（例如目标已由别人完成、权限关闭等）。 */
@@ -1037,12 +1083,12 @@ public final class ScaffoldManager {
             return;
         }
         boolean standingOnTower = false;
-        if (player != null && currentTopY >= baseY) {
+        if (player != null && base != null && currentTopY >= baseY) {
             BlockPos feet = feetCell(player);
             standingOnTower = feet.getX() == towerX && feet.getZ() == towerZ
                     && feet.getY() >= baseY && feet.getY() <= currentTopY + 1;
         }
-        if (currentTopY >= baseY) {
+        if (base != null && currentTopY >= baseY) {
             for (int y = currentTopY; y >= baseY; y--) {
                 BlockPos pos = baseAt(y);
                 BlockState state = level.getBlockState(pos);
@@ -1064,7 +1110,7 @@ public final class ScaffoldManager {
                 }
             }
         }
-        currentTopY = -1;
+        currentTopY = Integer.MIN_VALUE;
         error = null;
         finishTeardown();
         if (standingOnTower) {
@@ -1078,7 +1124,7 @@ public final class ScaffoldManager {
             tracker.onTowerReleased(base, lastGameTime);
             tracked = false;
         }
-        currentTopY = -1;
+        currentTopY = Integer.MIN_VALUE;
         error = null;
         finishTeardown();
     }

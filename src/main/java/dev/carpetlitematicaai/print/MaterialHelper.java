@@ -38,11 +38,12 @@ public final class MaterialHelper {
         return false;
     }
 
-    /** 估计背包还能放下多少个该物品（含已有堆叠的空位）。 */
+    /** 估计背包还能放下多少个该物品（含已有堆叠的空位；仅统计主背包与快捷栏 36 格，不含护甲/副手）。 */
     public static int capacityFor(ServerPlayer player, ItemStack prototype) {
         int capacity = 0;
         var inventory = player.getInventory();
-        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+        int mainSlots = Math.min(inventory.getContainerSize(), net.minecraft.world.entity.player.Inventory.INVENTORY_SIZE);
+        for (int slot = 0; slot < mainSlots; slot++) {
             ItemStack stack = inventory.getItem(slot);
             if (stack.isEmpty()) {
                 capacity += prototype.getMaxStackSize();
@@ -82,7 +83,7 @@ public final class MaterialHelper {
         for (int slot = 0; slot < container.getContainerSize() && remainingWanted > 0; slot++) {
             ItemStack stack = container.getItem(slot);
             if (stack.isEmpty() || stack.getItem() != wanted) continue;
-            int room = capacityFor(player, new ItemStack(wanted));
+            int room = capacityFor(player, stack);
             if (room <= 0) break;
             int amount = Math.min(Math.min(stack.getCount(), remainingWanted), room);
             if (amount <= 0) continue;
@@ -91,8 +92,17 @@ public final class MaterialHelper {
             int moved = removed.getCount();
             boolean ok = player.getInventory().add(removed);
             if (!ok && !removed.isEmpty()) {
-                // 容量计算可能因组件不同略有偏差；把多余部分放回容器
-                container.setItem(slot, removed);
+                // 容量计算可能因组件不同略有偏差；把未放入部分合并回原槽，避免覆盖槽内剩余物品
+                ItemStack current = container.getItem(slot);
+                if (current.isEmpty()) {
+                    container.setItem(slot, removed);
+                } else if (ItemStack.isSameItemSameComponents(current, removed)
+                        && current.getCount() + removed.getCount() <= current.getMaxStackSize()) {
+                    current.grow(removed.getCount());
+                    container.setItem(slot, current);
+                } else {
+                    giveOrDrop(player, removed);
+                }
                 moved -= removed.getCount();
             }
             taken += moved;

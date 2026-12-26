@@ -48,6 +48,10 @@ public final class ItemResolver {
         BLOCK_TO_ITEM.put("minecraft:cave_vines", "minecraft:glow_berries");
         BLOCK_TO_ITEM.put("minecraft:cave_vines_plant", "minecraft:glow_berries");
         BLOCK_TO_ITEM.put("minecraft:kelp_plant", "minecraft:kelp");
+        BLOCK_TO_ITEM.put("minecraft:weeping_vines_plant", "minecraft:weeping_vines");
+        BLOCK_TO_ITEM.put("minecraft:twisting_vines_plant", "minecraft:twisting_vines");
+        BLOCK_TO_ITEM.put("minecraft:big_dripleaf_stem", "minecraft:big_dripleaf");
+        BLOCK_TO_ITEM.put("minecraft:bamboo_sapling", "minecraft:bamboo");
 
         // 没有物品的“状态方块”：打印器无法用一桶水/一把火重建这些瞬间状态
         BLOCK_TO_ITEM.put("minecraft:piston_head", UNSET);
@@ -144,11 +148,11 @@ public final class ItemResolver {
         String id = blockId(state.getBlock());
         if (FluidTargets.isLiquidBlock(state)
                 && !state.getFluidState().isEmpty() && state.getFluidState().isSource()) {
-            return state.getFluidState().getType() == net.minecraft.world.level.material.Fluids.WATER
-                    || state.getFluidState().getType() == net.minecraft.world.level.material.Fluids.LAVA;
+            return state.getFluidState().getType().getBucket() != Items.AIR;
         }
         if (FluidTargets.isWaterloggedTarget(state)) return true;
-        return id.equals("minecraft:water_cauldron") || id.equals("minecraft:lava_cauldron")
+        return id.equals("minecraft:powder_snow")
+                || id.equals("minecraft:water_cauldron") || id.equals("minecraft:lava_cauldron")
                 || id.equals("minecraft:powder_snow_cauldron");
     }
 
