@@ -1,10 +1,16 @@
 package dev.carpetlitematicaai.verify;
 
+import dev.carpetlitematicaai.PrinterSettings;
+import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.litematic.RailSupport;
+import dev.carpetlitematicaai.litematic.SignSupport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.CeilingHangingSignBlock;
+import net.minecraft.world.level.block.WallHangingSignBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -120,7 +126,9 @@ public final class LayerVerifier {
             return null;
         }
 
-        if (actual == expected) return null;
+        if (actual == expected) {
+            return signDataCheck(level, world, rel, target);
+        }
         if (actual.getBlock() == expected.getBlock() && onlySoftPropertiesDiffer(expected, actual)) {
             return new Mismatch(rel, Mismatch.Kind.SOFT,
                     "仅剩跨层/动态属性差异：" + propertyDiff(expected, actual));
@@ -129,21 +137,42 @@ public final class LayerVerifier {
                 "需要 " + describe(expected) + "，当前为 " + describe(actual));
     }
 
+    private static Mismatch signDataCheck(ServerLevel level, BlockPos world, BlockPos rel, BlockTarget target) {
+        if (!PrinterSettings.allowBlockEntityNbt() || target.state() == null
+                || !SignSupport.isSign(target.state())) {
+            return null;
+        }
+        String detail = BlockEntityDataSupport.signDataMismatch(level, world, target);
+        if (detail == null) return null;
+        return new Mismatch(rel, Mismatch.Kind.SOFT, "告示牌文本/样式差异：" + detail);
+    }
+
     public static boolean onlySoftPropertiesDiffer(BlockState expected, BlockState actual) {
         if (expected.getBlock() != actual.getBlock()) return false;
+        // 铁轨的 shape 不能被当作“跨层动态属性”放行：错误连接会直接改变轨道走向。
         Map<Property<?>, Comparable<?>> ev = expected.getValues();
         Map<Property<?>, Comparable<?>> av = actual.getValues();
         for (Map.Entry<Property<?>, Comparable<?>> entry : ev.entrySet()) {
             Comparable<?> other = av.get(entry.getKey());
             if (other == null || !entry.getValue().equals(other)) {
-                if (!SOFT_PROPERTIES.contains(entry.getKey().getName())) return false;
+                if (!isSoftProperty(expected, entry.getKey().getName())) return false;
             }
         }
         // 相同方块的状态属性集合一致；这里额外检查实际状态里是否有 expected 没有的属性
         for (Property<?> prop : av.keySet()) {
-            if (!ev.containsKey(prop) && !SOFT_PROPERTIES.contains(prop.getName())) return false;
+            if (!ev.containsKey(prop) && !isSoftProperty(expected, prop.getName())) return false;
         }
         return true;
+    }
+
+    private static boolean isSoftProperty(BlockState state, String name) {
+        if (RailSupport.isRail(state) && "shape".equals(name)) return false;
+        if ("attached".equals(name)
+                && (state.getBlock() instanceof CeilingHangingSignBlock
+                || state.getBlock() instanceof WallHangingSignBlock)) {
+            return false;
+        }
+        return SOFT_PROPERTIES.contains(name);
     }
 
     private static String propertyDiff(BlockState expected, BlockState actual) {

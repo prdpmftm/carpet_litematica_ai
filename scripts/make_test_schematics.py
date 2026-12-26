@@ -321,5 +321,103 @@ def main():
     indices12 = indices_from_map(size12, mapping12, {"air": 0, "stone": 1})
     write_schematic(os.path.join(outdir, "test_bridge.litematic"), "test_bridge", size12, palette12, indices12)
 
+    # 13) 铁轨回归：直线/弯道/坡道与动力、探测、激活铁轨，带石头支撑和坡道高端方块。
+    size13 = (8, 2, 5)
+    palette13 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+        palette_entry("minecraft:rail", shape="north_south", waterlogged="false"),
+        palette_entry("minecraft:rail", shape="east_west", waterlogged="false"),
+        palette_entry("minecraft:rail", shape="south_east", waterlogged="false"),
+        palette_entry("minecraft:rail", shape="ascending_north", waterlogged="false"),
+        palette_entry("minecraft:powered_rail", shape="north_south", powered="false", waterlogged="false"),
+        palette_entry("minecraft:detector_rail", shape="east_west", powered="false", waterlogged="false"),
+        palette_entry("minecraft:activator_rail", shape="north_south", powered="false", waterlogged="false"),
+    ]
+    mapping13 = {}
+    for x in range(8):
+        for z in range(5):
+            mapping13[(x, 0, z)] = "stone"
+    mapping13[(0, 1, 0)] = "rail_ns"
+    mapping13[(2, 1, 0)] = "rail_ew"
+    mapping13[(4, 1, 0)] = "rail_curve"
+    mapping13[(4, 1, 1)] = "rail_ns"
+    mapping13[(5, 1, 0)] = "rail_ew"
+    mapping13[(0, 1, 1)] = "stone"
+    mapping13[(0, 1, 2)] = "rail_slope"
+    mapping13[(2, 1, 2)] = "powered"
+    mapping13[(4, 1, 2)] = "detector"
+    mapping13[(6, 1, 2)] = "activator"
+    indices13 = indices_from_map(size13, mapping13, {
+        "air": 0, "stone": 1, "rail_ns": 2, "rail_ew": 3, "rail_curve": 4,
+        "rail_slope": 5, "powered": 6, "detector": 7, "activator": 8,
+    })
+    write_schematic(os.path.join(outdir, "test_rails.litematic"), "test_rails", size13, palette13, indices13)
+
+    # 14) 告示牌回归：站立/墙面/天花板悬挂/墙面悬挂，加上旧版 Text1..4 数据。
+    size14 = (10, 3, 3)
+    palette14 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+        palette_entry("minecraft:oak_sign", rotation="0", waterlogged="false"),
+        palette_entry("minecraft:oak_wall_sign", facing="north", waterlogged="false"),
+        palette_entry("minecraft:oak_hanging_sign", rotation="0", attached="false", waterlogged="false"),
+        palette_entry("minecraft:oak_wall_hanging_sign", facing="north", waterlogged="false"),
+    ]
+    mapping14 = {}
+    for x in range(10):
+        for z in range(3):
+            mapping14[(x, 0, z)] = "stone"
+    mapping14[(0, 1, 0)] = "sign"
+    mapping14[(2, 1, 0)] = "wall_sign"
+    mapping14[(2, 1, 1)] = "stone"
+    mapping14[(4, 1, 0)] = "hanging_sign"
+    mapping14[(4, 2, 0)] = "stone"
+    mapping14[(6, 1, 0)] = "wall_hanging_sign"
+    mapping14[(5, 1, 0)] = "stone"
+    mapping14[(7, 1, 0)] = "stone"
+    mapping14[(8, 1, 0)] = "sign"
+    indices14 = indices_from_map(size14, mapping14, {
+        "air": 0, "stone": 1, "sign": 2, "wall_sign": 3,
+        "hanging_sign": 4, "wall_hanging_sign": 5,
+    })
+
+    def sign_sides(front_lines, back_lines, front_color="black", back_color="black",
+                   front_glow=False, back_glow=False):
+        return {
+            "messages": lst(TAG_STRING, front_lines),
+            "color": str_tag(front_color),
+            "has_glowing_text": byte_tag(1 if front_glow else 0),
+        }, {
+            "messages": lst(TAG_STRING, back_lines),
+            "color": str_tag(back_color),
+            "has_glowing_text": byte_tag(1 if back_glow else 0),
+        }
+
+    f0, b0 = sign_sides(
+        ['{"text":"Carpet"}', '{"text":"Litematica AI"}', '{"text":"Line 3"}', ''],
+        ['{"text":"Back 1"}', '{"text":"Back 2"}', '', ''],
+        front_color="red", back_color="blue", front_glow=True)
+    f1, b1 = sign_sides(['{"text":"Wall front"}', '', '', ''], ['{"text":"Wall back"}', '', '', ''])
+    f2, b2 = sign_sides(['{"text":"Ceiling hanging"}', '', '', ''], ['{"text":"Hanging back"}', '', '', ''])
+    f3, b3 = sign_sides(['{"text":"Wall hanging"}', '', '', ''], ['', '', '', ''])
+    tile_entities14 = [
+        {"id": str_tag("minecraft:sign"), "x": int_tag(0), "y": int_tag(1), "z": int_tag(0),
+         "is_waxed": byte_tag(1), "front_text": comp(f0), "back_text": comp(b0), "components": comp({})},
+        {"id": str_tag("minecraft:sign"), "x": int_tag(2), "y": int_tag(1), "z": int_tag(0),
+         "is_waxed": byte_tag(0), "front_text": comp(f1), "back_text": comp(b1), "components": comp({})},
+        {"id": str_tag("minecraft:hanging_sign"), "x": int_tag(4), "y": int_tag(1), "z": int_tag(0),
+         "is_waxed": byte_tag(0), "front_text": comp(f2), "back_text": comp(b2), "components": comp({})},
+        {"id": str_tag("minecraft:hanging_sign"), "x": int_tag(6), "y": int_tag(1), "z": int_tag(0),
+         "is_waxed": byte_tag(0), "front_text": comp(f3), "back_text": comp(b3), "components": comp({})},
+        {"id": str_tag("minecraft:sign"), "x": int_tag(8), "y": int_tag(1), "z": int_tag(0),
+         "Text1": str_tag('{"text":"Legacy 1"}'), "Text2": str_tag('{"text":"Legacy 2"}'),
+         "Text3": str_tag(""), "Text4": str_tag(""),
+         "Color": str_tag("green"), "GlowingText": byte_tag(1), "IsWaxed": byte_tag(1),
+         "components": comp({})},
+    ]
+    write_schematic(os.path.join(outdir, "test_signs.litematic"), "test_signs", size14, palette14, indices14,
+                    tile_entities=tile_entities14)
+
 if __name__ == "__main__":
     main()

@@ -11,13 +11,16 @@ import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.litematic.PlacementRole;
+import dev.carpetlitematicaai.litematic.RailSupport;
 import dev.carpetlitematicaai.litematic.SchematicPreprocessor;
+import dev.carpetlitematicaai.litematic.SignSupport;
 import dev.carpetlitematicaai.movement.ServerNavigator;
 import dev.carpetlitematicaai.movement.ServerPathfinder;
 import dev.carpetlitematicaai.region.RegionClip;
 import dev.carpetlitematicaai.verify.LayerVerifier;
 import dev.carpetlitematicaai.verify.Mismatch;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -36,6 +39,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
@@ -44,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -71,7 +76,8 @@ public final class PrinterJob {
 
     private enum WaitKind { SOFT, HARD, DEFERRED_REACH }
     private record WaitInfo(WaitKind kind, String message, boolean skippable) {}
-    private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq) {}
+    private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq,
+                             double centerDistanceSq) {}
 
     private static final int MAX_TICKETS = 512;
     private static final int MAX_ACTIONS_PER_TARGET = 10;
@@ -80,6 +86,9 @@ public final class PrinterJob {
     private static final int DEFERRED_REACH_COOLDOWN = 60;
     private static final int DEFERRED_REACH_MOVED_COOLDOWN = 15;
     private static final int ACTIVE_STALL_TIMEOUT = 1200;
+    private static final int RAIL_RECHECK_TICKS = 2;
+    private static final int MAX_RAIL_FIX_ATTEMPTS = 6;
+    private static final int BLOCKING_RETRY_TICKS = 200;
 
     private static final TicketType PRINT_TICKET = new TicketType(0L,
             TicketType.FLAG_LOADING | TicketType.FLAG_SIMULATION | TicketType.FLAG_KEEP_DIMENSION_ACTIVE);
@@ -125,6 +134,10 @@ public final class PrinterJob {
 
     private final Map<BlockPos, WaitInfo> waitReasons = new LinkedHashMap<>();
     private final Map<BlockPos, String> hardBlocked = new LinkedHashMap<>();
+    private final Map<BlockPos, String> blockingIssues = new LinkedHashMap<>();
+    private final Map<BlockPos, Integer> blockingRetryAfter = new HashMap<>();
+    private final Map<BlockPos, Integer> railCheckDue = new LinkedHashMap<>();
+    private final Map<BlockPos, Integer> railFixAttempts = new HashMap<>();
     private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
     private final Map<BlockPos, BlockPos> deferredReachFrom = new HashMap<>();
     private final Map<BlockPos, Integer> deferAttempts = new HashMap<>();
@@ -451,6 +464,8 @@ public final class PrinterJob {
             return;
         }
 
+        processRailChecks(player);
+
         if (cooldown > 0) {
             cooldown--;
             return;
@@ -505,6 +520,8 @@ public final class PrinterJob {
                 if (!movedAway) continue;
             }
             if (hardBlocked.containsKey(rel)) continue;
+            // 正在等待原版邻居更新稳定的铁轨先交给修正队列处理，避免马上被重挖重放。
+            if (railCheckDue.containsKey(rel)) continue;
             BlockTarget target = schematic.targets().get(rel);
             if (target == null) continue;
             if (target.skipPlacement()) continue;
@@ -545,6 +562,8 @@ public final class PrinterJob {
 
             if (satisfied) {
                 clearWait(rel);
+                blockingIssues.remove(rel);
+                blockingRetryAfter.remove(rel);
                 softPending.remove(rel);
                 targetAttempts.remove(rel);
                 deferAttempts.remove(rel);
@@ -556,6 +575,11 @@ public final class PrinterJob {
                 clearWait(rel);
                 softPending.add(rel);
                 continue;
+            }
+
+            if (blockingIssues.containsKey(rel)) {
+                setWait(rel, WaitKind.HARD, "阻塞：" + blockingIssues.get(rel));
+                if (tickCount < blockingRetryAfter.getOrDefault(rel, 0)) continue;
             }
 
             if (target.unresolved()) {
@@ -603,6 +627,14 @@ public final class PrinterJob {
                 setWait(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
                 continue;
             }
+            if (!RailSupport.supportsReady(level, world, target.state())) {
+                setWait(rel, WaitKind.SOFT, "等待铁轨坡道高端方块就位");
+                continue;
+            }
+            if (!SignSupport.supportsReady(level, world, target.state())) {
+                setWait(rel, WaitKind.SOFT, "等待告示牌支撑方块就位");
+                continue;
+            }
 
             if (obstacle) {
                 if (!PrinterSettings.allowBreak()) {
@@ -639,9 +671,19 @@ public final class PrinterJob {
             int dy = world.getY() - playerFeet.getY();
             int dz = world.getZ() - playerFeet.getZ();
             boolean overhead = (dx == 0 && dz == 0 && dy >= 1 && dy <= 2);
-            int priority = observer ? 3 : (target.fluidSource() ? 2 : 1);
+            var railShape = target.state() == null ? null : RailSupport.shape(target.state());
+            boolean curveWaiting = RailSupport.isCurve(railShape) && railCurveNeedsNeighbors(world, railShape);
+            int priority = observer ? 3 : (target.fluidSource() ? 2 : (curveWaiting ? 2 : 1));
             double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
-            candidates.add(new Candidate(rel, priority, overhead, distance));
+            double centerDistanceSq = 0.0;
+            if (order.usesLayers() && schematic.sizeX() > 6 && schematic.sizeZ() > 6) {
+                double cx = (schematic.sizeX() - 1) / 2.0;
+                double cz = (schematic.sizeZ() - 1) / 2.0;
+                double cdx = target.x() - cx;
+                double cdz = target.z() - cz;
+                centerDistanceSq = cdx * cdx + cdz * cdz;
+            }
+            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq));
         }
 
         if (candidates.isEmpty()) {
@@ -671,6 +713,12 @@ public final class PrinterJob {
                     .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(c -> scheduler.bfsRank(c.rel()))
+                    .thenComparingDouble(Candidate::distanceSq);
+        } else if (order == BuildOrder.LAYER_ASC) {
+            // 大面积楼层优先处理中心目标，再由内向外推进，最后从边缘退出。
+            orderComparator = Comparator.comparingInt(Candidate::priority)
+                    .thenComparing(Candidate::overhead)
+                    .thenComparingDouble(Candidate::centerDistanceSq)
                     .thenComparingDouble(Candidate::distanceSq);
         } else {
             orderComparator = Comparator.comparingInt(Candidate::priority)
@@ -765,6 +813,98 @@ public final class PrinterJob {
         return LayerVerifier.check(level, schematic, anchor, front) == null;
     }
 
+    /**
+     * 弯道铁轨两端如果还有尚未就位的铁轨目标，降低它的当前优先级，
+     * 先放直线/相邻铁轨，减少原版重连把弯道掰成别的形状。
+     */
+    private boolean railCurveNeedsNeighbors(BlockPos world, RailShape shape) {
+        for (Direction dir : RailSupport.curveDirections(shape)) {
+            BlockPos neighborWorld = world.relative(dir);
+            BlockPos neighborRel = schematic.toRelative(anchor, neighborWorld);
+            if (neighborRel == null || !scopedTargets.contains(neighborRel)) continue;
+            BlockTarget neighbor = schematic.targets().get(neighborRel);
+            if (neighbor == null || neighbor.state() == null || !RailSupport.isRail(neighbor.state())) continue;
+            if (!level.isLoaded(neighborWorld)) return true;
+            if (!RailSupport.shapeMatches(level.getBlockState(neighborWorld), neighbor.state())) return true;
+        }
+        return false;
+    }
+
+    /** 放置铁轨后登记延迟形状检查，并把相邻铁轨也纳入复查。 */
+    private void scheduleRailChecks(BlockPos rel, BlockPos world, BlockTarget target) {
+        if (target.state() == null || !RailSupport.isRail(target.state())) return;
+        railCheckDue.put(rel, tickCount + RAIL_RECHECK_TICKS);
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos neighborWorld = world.relative(dir);
+            BlockPos neighborRel = schematic.toRelative(anchor, neighborWorld);
+            if (neighborRel == null || !scopedTargets.contains(neighborRel)) continue;
+            BlockTarget neighbor = schematic.targets().get(neighborRel);
+            if (neighbor != null && neighbor.state() != null && RailSupport.isRail(neighbor.state())) {
+                railCheckDue.putIfAbsent(neighborRel, tickCount + RAIL_RECHECK_TICKS);
+            }
+        }
+    }
+
+    /**
+     * 等待 1~2 tick 后复核铁轨 shape；邻居更新改写时按投影状态精确修正。
+     * 多轮仍不稳定时把目标记为不可跳过的阻塞项，阻止继续封顶。
+     */
+    private void processRailChecks(ServerPlayer player) {
+        if (railCheckDue.isEmpty()) return;
+        Iterator<Map.Entry<BlockPos, Integer>> iterator = railCheckDue.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<BlockPos, Integer> entry = iterator.next();
+            if (entry.getValue() > tickCount) continue;
+            BlockPos rel = entry.getKey();
+            iterator.remove();
+            BlockTarget target = schematic.targets().get(rel);
+            if (target == null || target.state() == null || !RailSupport.isRail(target.state())) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) {
+                railCheckDue.put(rel, tickCount + RAIL_RECHECK_TICKS);
+                continue;
+            }
+            BlockState actual = level.getBlockState(world);
+            if (!RailSupport.isRail(actual)) continue;
+            if (RailSupport.shapeMatches(actual, target.state())) {
+                railFixAttempts.remove(rel);
+                if (blockingIssues.remove(rel) != null) clearWait(rel);
+                continue;
+            }
+            if (!PrinterSettings.allowPlace()) {
+                setWait(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
+                continue;
+            }
+            int attempts = railFixAttempts.merge(rel, 1, Integer::sum);
+            if (attempts > MAX_RAIL_FIX_ATTEMPTS) {
+                railFixAttempts.remove(rel);
+                markBlocking(rel, "铁轨形状反复被邻居改写");
+                continue;
+            }
+            if (level.setBlock(world, placementState(target), Block.UPDATE_ALL)) {
+                fluidCache.markDirtyAround(world);
+                verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
+                scheduleRailChecks(rel, world, target);
+            } else {
+                markBlocking(rel, "服务器拒绝修正铁轨形状");
+            }
+        }
+    }
+
+    /** 记录需要阻止层推进的目标，并只在新阻塞时广播一次坐标与原因。 */
+    private void markBlocking(BlockPos rel, String reason) {
+        String previous = blockingIssues.putIfAbsent(rel, reason);
+        blockingRetryAfter.put(rel, tickCount + BLOCKING_RETRY_TICKS);
+        setWait(rel, WaitKind.HARD, "阻塞：" + reason);
+        if (previous != null) return;
+        BlockTarget target = schematic.targets().get(rel);
+        BlockPos world = target == null ? rel : schematic.toWorld(anchor, target);
+        String message = "Carpet Litematica AI：假人 " + playerName + " 的目标 " + world.toShortString()
+                + " 阻塞，已停止继续上一层：" + reason;
+        server.getPlayerList().broadcastSystemMessage(Component.literal(message), false);
+        CarpetLitematicaAiMod.LOGGER.warn(message);
+    }
+
     // ------------------------------------------------------------------
     // 当前目标执行
     // ------------------------------------------------------------------
@@ -852,6 +992,14 @@ public final class PrinterJob {
 
         if (needsSupportCheck(target) && !target.state().canSurvive(level, world)) {
             abortActive(rel, WaitKind.SOFT, "等待支撑/相邻方块就位");
+            return;
+        }
+        if (!RailSupport.supportsReady(level, world, target.state())) {
+            abortActive(rel, WaitKind.SOFT, "等待铁轨坡道高端方块就位");
+            return;
+        }
+        if (!SignSupport.supportsReady(level, world, target.state())) {
+            abortActive(rel, WaitKind.SOFT, "等待告示牌支撑方块就位");
             return;
         }
 
@@ -1017,6 +1165,8 @@ public final class PrinterJob {
 
     private void finishActive(BlockPos rel) {
         clearWait(rel);
+        blockingIssues.remove(rel);
+        blockingRetryAfter.remove(rel);
         softPending.remove(rel);
         targetAttempts.remove(rel);
         deferAttempts.remove(rel);
@@ -1066,10 +1216,10 @@ public final class PrinterJob {
             retryAfter.remove(rel);
             deferredReachFrom.remove(rel);
             waitReasons.remove(rel);
-            hardBlocked.put(rel, blockedReason);
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，停止重试（{}）",
                     playerName, rel.toShortString(), blockedReason);
-            abortActive(rel, WaitKind.HARD, blockedReason);
+            markBlocking(rel, blockedReason);
+            abortActive(rel, WaitKind.HARD, "阻塞：" + blockedReason);
             return;
         }
         retryAfter.put(rel, tickCount + DEFERRED_REACH_COOLDOWN);
@@ -1129,6 +1279,12 @@ public final class PrinterJob {
 
         BlockState expected = placementState(target);
         if (expected == null) return "方块无法识别";
+        if (RailSupport.isRail(expected)) {
+            RailSupport.alignPlayer(player, expected);
+        }
+        if (SignSupport.isSign(expected)) {
+            SignSupport.alignPlayer(player, expected);
+        }
 
         Companion companion = companionFor(world, target);
         if (companion != null) {
@@ -1175,6 +1331,13 @@ public final class PrinterJob {
         level.playSound(null, world, expected.getSoundType().getPlaceSound(), SoundSource.BLOCKS,
                 1.0f, 0.8f + level.getRandom().nextFloat() * 0.2f);
         applyBlockEntityData(player, target, world);
+        if (RailSupport.isRail(expected)) {
+            BlockPos rel = schematic.toRelative(anchor, world);
+            if (rel != null) {
+                railFixAttempts.remove(rel);
+                scheduleRailChecks(rel, world, target);
+            }
+        }
         return null;
     }
 
@@ -1420,6 +1583,8 @@ public final class PrinterJob {
             }
         }
         if (hasBlockingHardWait()) return;
+        if (!blockingIssues.isEmpty()) return;
+        if (!railCheckDue.isEmpty()) return;
         // 延后目标可能只是需要等冷却结束后重试。只要还有可重试的延后项，就不要提前进入
         // 逐层校验或最终校验，否则冷却尚未结束就会把暂时不可达误判成永久失败。
         if (hasPendingDeferredRetry()) return;
@@ -1474,9 +1639,8 @@ public final class PrinterJob {
         if (hard > 0) {
             if (layerVerifyFailures >= 3) {
                 for (Mismatch mismatch : hardList) {
-                    hardBlocked.putIfAbsent(mismatch.relativePos(), "逐层校验连续失败：" + mismatch.detail());
+                    markBlocking(mismatch.relativePos(), "逐层校验连续失败：" + mismatch.detail());
                 }
-                advanceLayer();
                 return;
             }
             layerVerifyFailures++;
@@ -1611,6 +1775,7 @@ public final class PrinterJob {
         return !(message.contains("权限关闭")
                 || message.contains("无法破坏")
                 || message.contains("服务器拒绝")
+                || message.contains("阻塞")
                 || message.contains("目标反复失败"));
     }
 
@@ -1756,6 +1921,20 @@ public final class PrinterJob {
                 lines.add("无法还原：" + hardBlocked.size() + " 项");
                 hardBlocked.entrySet().stream().limit(3)
                         .forEach(e -> lines.add("  - " + e.getKey().toShortString() + " " + e.getValue()));
+            }
+            if (!blockingIssues.isEmpty()) {
+                lines.add("当前层阻塞：" + blockingIssues.size() + " 项（不会静默封顶）");
+                int shown = 0;
+                for (Map.Entry<BlockPos, String> entry : blockingIssues.entrySet()) {
+                    if (shown++ >= 5) break;
+                    BlockTarget target = schematic.targets().get(entry.getKey());
+                    BlockPos world = target == null ? entry.getKey() : schematic.toWorld(anchor, target);
+                    lines.add("  - " + world.toShortString() + " " + entry.getValue());
+                }
+                if (blockingIssues.size() > 5) lines.add("  ……还有 " + (blockingIssues.size() - 5) + " 项");
+            }
+            if (!railCheckDue.isEmpty()) {
+                lines.add("铁轨形状复查：" + railCheckDue.size() + " 个目标");
             }
             long hardWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.HARD).count();
             long softWaits = waitReasons.values().stream().filter(w -> w.kind() == WaitKind.SOFT).count();

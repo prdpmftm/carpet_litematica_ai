@@ -5,6 +5,8 @@ import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
@@ -30,6 +32,8 @@ public final class ServerPathfinder {
     public static final double INTERACT_REACH = 4.5;
     public static final double PATH_GOAL_REACH = 4.2;
     private static final int MAX_NODES = 9000;
+    /** 站在临时脚手架上的额外寻路代价：约为普通行走的 8 倍，优先使用已建楼梯/地板。 */
+    private static final int SCAFFOLD_SUPPORT_COST = 80;
     private static final Direction[] CARDINALS = {
             Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST
     };
@@ -183,7 +187,7 @@ public final class ServerPathfinder {
             // 同层
             BlockPos same = new BlockPos(nx, pos.getY(), nz);
             if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
-                result.add(new Neighbor(same, 10 + hazardPenalty(level, same)));
+                result.add(new Neighbor(same, 10 + hazardPenalty(level, same) + supportPenalty(level, same)));
             } else if (pos.getY() >= minY && pos.getY() <= maxY
                     && isHeadClearForJump(level, pos)) {
                 // 跑酷：安全跳过 1~3 格宽缺口；起跳/落点/缺口上方都必须无遮挡。
@@ -212,7 +216,8 @@ public final class ServerPathfinder {
                         }
                     }
                     if (clear) {
-                        result.add(new Neighbor(landing, 18 + gap * 8 + hazardPenalty(level, landing)));
+                        result.add(new Neighbor(landing,
+                                18 + gap * 8 + hazardPenalty(level, landing) + supportPenalty(level, landing)));
                     }
                 }
             }
@@ -220,7 +225,7 @@ public final class ServerPathfinder {
             if (pos.getY() + 1 <= maxY && isHeadClearForJump(level, pos)) {
                 BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
                 if (isStandable(level, up)) {
-                    result.add(new Neighbor(up, 16 + hazardPenalty(level, up)));
+                    result.add(new Neighbor(up, 16 + hazardPenalty(level, up) + supportPenalty(level, up)));
                 }
             }
             // 最多下落三格：水平迈出时头部仍在 pos.getY() + 1，落点上方直到 pos.getY() + 1 均需净空
@@ -237,7 +242,8 @@ public final class ServerPathfinder {
                     }
                 }
                 if (clear) {
-                    result.add(new Neighbor(down, 10 + drop * 6 + hazardPenalty(level, down)));
+                    result.add(new Neighbor(down,
+                            10 + drop * 6 + hazardPenalty(level, down) + supportPenalty(level, down)));
                 }
                 break;
             }
@@ -258,7 +264,7 @@ public final class ServerPathfinder {
                 if (!isBodySpace(level, sideA) || !isBodySpace(level, sideA.above())
                         || !isBodySpace(level, sideB) || !isBodySpace(level, sideB.above())) continue;
                 if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, diag)) {
-                    result.add(new Neighbor(diag, 14 + hazardPenalty(level, diag)));
+                    result.add(new Neighbor(diag, 14 + hazardPenalty(level, diag) + supportPenalty(level, diag)));
                 }
             }
         }
@@ -275,6 +281,15 @@ public final class ServerPathfinder {
             if (level.isLoaded(pos) && isHazardBlock(level.getBlockState(pos))) hazards++;
         }
         return hazards * 30;
+    }
+
+    /** 脚手架只是临时手段；在 A* 中明显提高站在脚手架上的代价，让已建楼梯/半砖/地板优先。 */
+    private static int supportPenalty(ServerLevel level, BlockPos feet) {
+        BlockPos below = feet.below();
+        if (level.isLoaded(below) && level.getBlockState(below).is(Blocks.SCAFFOLDING)) {
+            return SCAFFOLD_SUPPORT_COST;
+        }
+        return 0;
     }
 
     /** 两个路径节点之间是 1~3 格宽的跑酷缺口时返回缺口宽度，否则返回 0。 */
@@ -302,8 +317,13 @@ public final class ServerPathfinder {
         if (support.is(Blocks.MAGMA_BLOCK) || support.is(Blocks.CACTUS) || support.is(Blocks.SWEET_BERRY_BUSH)) {
             return false;
         }
-        return support.isFaceSturdy(level, belowPos, Direction.UP)
-                || support.is(Blocks.SCAFFOLDING);
+        if (support.isFaceSturdy(level, belowPos, Direction.UP)
+                || support.is(Blocks.SCAFFOLDING)) {
+            return true;
+        }
+        // 下半砖/楼梯的顶面不是完整实心面，但玩家实际可以站在其上。
+        return (support.getBlock() instanceof SlabBlock || support.getBlock() instanceof StairBlock)
+                && !support.getCollisionShape(level, belowPos).isEmpty();
     }
 
     /** 校验从当前脚部格起跳或向上垫脚手架时，头顶正上方（feet + 2）是否无碰撞阻挡。 */
