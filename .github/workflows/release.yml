@@ -35,7 +35,15 @@ jobs:
       - name: Build mod with Gradle
         run: |
           chmod +x gradlew
-          ./gradlew build
+          set +e
+          ./gradlew build -Dorg.gradle.jvmargs=-Xmx4g --no-daemon --stacktrace 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            ERR_MSG="$(tail -n 35 build.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')"
+            echo "::error title=Gradle Build Failed::$ERR_MSG"
+            exit "$rc"
+          fi
 
       - name: Collect formal mod JARs
         run: |
