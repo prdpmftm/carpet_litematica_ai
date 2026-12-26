@@ -1807,20 +1807,19 @@ public final class PrinterJob {
         String msg = (reason == null || reason.isBlank()) ? "头顶受阻/暂时不可达" : reason;
         int attempts = deferAttempts.merge(rel, 1, Integer::sum);
         if (attempts > MAX_DEFERRED_RETRIES) {
-            String blockedReason = "连续 " + attempts + " 次临时不可达：" + msg;
+            String skippedReason = "连续 " + attempts + " 次暂时不可达（已跳过，稍后回填）：" + msg;
             deferAttempts.remove(rel);
             targetAttempts.remove(rel);
-            retryAfter.remove(rel);
+            retryAfter.put(rel, tickCount + DEFERRED_REACH_FINAL);
             deferredReachFrom.remove(rel);
             deferMovedRetryAt.remove(rel);
             deferLastReason.remove(rel);
             BlockTarget target = schematic.targets().get(rel);
             if (target != null) negativeReach.remove(regionKey(schematic.toWorld(anchor, target)));
             waitReasons.remove(rel);
-            CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，停止重试（{}）",
-                    playerName, rel.toShortString(), blockedReason);
-            markBlocking(rel, blockedReason);
-            abortActive(rel, WaitKind.HARD, "阻塞：" + blockedReason);
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，先跳过继续推进并在后续回填（{}）",
+                    playerName, rel.toShortString(), skippedReason);
+            abortActive(rel, WaitKind.HARD, skippedReason);
             return;
         }
         int cooldown = attempts == 1 ? DEFERRED_REACH_COOLDOWN
@@ -2640,12 +2639,15 @@ public final class PrinterJob {
         if (target != null) negativeReach.remove(regionKey(schematic.toWorld(anchor, target)));
     }
 
-    /** 是否仍有等待冷却、可再次尝试的 DEFERRED_REACH 目标。 */
+    /** 是否仍有当前层首轮等待冷却、可再次尝试的 DEFERRED_REACH 目标（避免跨层或多次失败长期卡住层推进）。 */
     private boolean hasPendingDeferredRetry() {
+        boolean layered = !finalizing && buildOrder().usesLayers();
         for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
-            if (entry.getValue().kind() == WaitKind.DEFERRED_REACH && !hardBlocked.containsKey(entry.getKey())) {
-                return true;
-            }
+            BlockPos rel = entry.getKey();
+            if (entry.getValue().kind() != WaitKind.DEFERRED_REACH || hardBlocked.containsKey(rel)) continue;
+            if (layered && rel.getY() != currentLayer) continue;
+            if (deferAttempts.getOrDefault(rel, 0) > 1) continue;
+            return true;
         }
         return false;
     }
