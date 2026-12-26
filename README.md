@@ -9,9 +9,9 @@
 
 Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附加模组。你只需放好 `.litematic` 投影、生成一个 Carpet 假人，再执行一条命令，假人就会按投影放置方块；可以选择逐层、最近优先或连通簇顺序，用 `pos1` / `pos2` 框选位置或只打印子区域，设置多个补给点后自动搜索箱子/潜影盒取料，高处够不到时会搭脚手架或水平桥，遇到水和红石也会先评估风险。模组还能还原方块实体数据、精细还原铁轨形状与告示牌朝向/文本，预处理床/门/活塞等成对或伸出状态，并支持任务持久化、HUD、打印前预览与重启恢复。
 
-> 这不是 Baritone 的整包移植。它只重写了与“投影打印”相关的服务端逻辑，不依赖 Litematica 或 Baritone 的运行时代码，**客户端无需安装**。
+> 这不是 Baritone 的整包移植。它只重写了与“投影打印”相关的服务端逻辑，不依赖 Litematica 或 Baritone 的运行时代码，**服务端必需；客户端可选安装同版本以获得快捷面板**。
 
-> **当前版本：`0.0.10-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **当前版本：`0.0.13-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -37,6 +37,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 - **📦 多补给点与潜影盒检索**：可绑定多个命名/编号补给点，按距离与库存自动选择；在补给点周围搜索箱子、木桶和潜影盒，并读取潜影盒内部物品。
 - **💾 任务持久化与恢复**：任务、选区、构建顺序、延后队列与补给点保存到存档目录，服务器重启后可用 `resume` 恢复。
 - **📊 HUD、GUI 与预览**：ActionBar 实时显示进度/速度/ETA；`gui` 提供可点击操作面板；`preview` 在开打前统计缺料、风险和耗时。
+- **🖥️ 可选客户端快捷面板**：客户端安装同版本 jar 后，可用快捷键（默认未绑定）或 `/fpui`、`/fakeplayerprintui` 打开仿 Litematica 的四分页面板（任务控制 / 投影选择 / 选区定位 / 规则配置），支持假人/宿主选择和投影搜索分页；按钮通过标准 `/fakeplayerprint`、`/player`、`/carpet` 指令操作。
 - **🛡️ 漏斗安全拆脚手架**：漏斗或漏斗矿车附近会逐个、贴身拆除，物品直接进假人背包，尽量不掉进漏斗。
 - **🧭 服务端寻路与防卡死**：使用 Carpet 假人的服务端动作驱动，自己走路、跳跃、靠近目标，不依赖客户端 Baritone；起跳/搭脚手架前会校验头顶净空，遇到头顶阻挡或位移停滞会自动绕行、临时延后（`DEFERRED_REACH`）并先打印其它可达方块，不再原地顶头卡死。
 - **⏱️ MSPT / 主线程保护**：A* 单次上限 3500 节点，分层低预算 1200 + 高预算；每个游戏 tick 全局最多 12000 节点/8 次搜索，超预算直接下 tick 继续。不可达区域 4×4×4 负缓存 80 tick（移动/方块变化失效）；无候选时 5 tick 再扫；流体模拟每 tick 最多 2 个源；重复延后日志节流。
@@ -61,7 +62,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 - 本模组是**服务端逻辑**：命令、Carpet 规则、投影解析、寻路和区块加载都在服务端执行。
 - **单人 / 局域网**：把模组放进 `mods/`，由游戏内置服务端加载。
-- **多人服务器**：**服务端必须安装**本模组、Fabric API 和 Carpet；客户端无需安装本模组。
+- **多人服务器**：**服务端必须安装**本模组、Fabric API 和 Carpet；客户端无需安装本模组，若想使用快捷面板可在客户端安装同版本 jar。
 - **投影文件放在服务端**，读取路径见下方“放置投影”。
 
 ### 兼容性说明
@@ -78,7 +79,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 1. 安装模组
 
-从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.10-beta.jar`，放进服务端的 `mods/`，并确认已安装：
+从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.13-beta.jar`，放进服务端的 `mods/`，并确认已安装：
 
 - Fabric API
 - Carpet（1.21.11 对应版本）
@@ -88,10 +89,10 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 把 `.litematic` 放到服务端目录：
 
 ```
-<服务端根目录>/config/carpet_litematica_ai/schematics/
+<服务端根目录>/schematics/
 ```
 
-游戏启动后会创建这个目录。也可以使用子目录，例如：
+如果使用 Litematica 的 `schematics/` 目录，请手动创建根目录下的 `schematics/`；旧目录 `config/carpet_litematica_ai/schematics/` 仍会自动创建并兼容。也可以使用子目录，例如：
 
 ```
 .../schematics/machine/big.litematic
@@ -187,11 +188,26 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ---
 
+## 🎛️ 客户端快捷面板（可选，0.0.12+，0.0.13 四分页）
+
+这是纯客户端快捷操作层，不改变服务端协议：把同版本 `carpet_litematica_ai-0.0.13-beta.jar` 放进**客户端**的 `mods/` 即可；专用服务端仍可只装服务端模组运行。模组 `environment` 保持 `*`，没有自定义网络包。
+
+- **打开方式**：在“控制 → 按键绑定”的 `Litematica AI 打印` 分类里给“打开假人打印快捷面板”绑定按键（默认未绑定）；或在聊天栏执行客户端指令 `/fpui` 或 `/fakeplayerprintui`。客户端指令只登记打开请求，会等聊天界面关闭后再打开面板。
+- **任务控制页**：假人 `◀/▶` 循环选择在线假人（可输入/生成/传送/加入协作）；投影 `◀/▶` 选择或加载；宿主“选”按钮选择在线协作主机；提供选区/脚下启动、暂停、继续、停止、查看状态、手动校验、打印预览和脚下补给。
+- **投影选择页**：搜索、刷新、分页浏览客户端 `schematics/` 下的 `.litematic`，点击行选中、右侧按钮一键加载；另提供服务端列表按钮。
+- **选区定位页**：设 pos1/pos2、选区信息、粒子预览、对齐/子区模式、脚下原点、清空选区。
+- **规则配置页**：`LAYER_ASC` / `NEAREST_FIRST` / `CLUSTER_BFS` 顺序，允许/禁止放水，开/关脚手架。
+- 深色青蓝界面，底部显示最近发送的指令和关闭按钮；“脚下”类按钮使用玩家当前方块坐标。
+
+按钮最终调用 `minecraft.player.connection.sendCommand(...)` 发送标准 `/fakeplayerprint`、`/player`、`/carpet` 指令，服务端按普通玩家指令执行和校验权限。服务端自带的 `/fakeplayerprint gui` 聊天面板仍保留。
+
+---
+
 ## 🔧 指令说明
 
 | 指令 | 作用 |
 |---|---|
-| `/fakeplayerprint load <file>` | 读取服务端 `schematics/` 目录下的 `.litematic`；支持空格、中文、子目录，手写引号可选 |
+| `/fakeplayerprint load <file>` | 优先读取服务端 `schematics/`，兼容 `config/carpet_litematica_ai/schematics/`；支持空格、中文、子目录，手写引号可选 |
 | `/fakeplayerprint pos1 [x y z]` | 设置选区第一个角点；不写坐标取玩家当前位置 |
 | `/fakeplayerprint pos2 [x y z]` | 设置选区第二个角点；不写坐标取玩家当前位置 |
 | `/fakeplayerprint region info` | 显示选区范围、尺寸、体积、模式、原点、与投影尺寸是否匹配、选区内目标数量 |
@@ -405,7 +421,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 - 创造模式不需要材料，可执行 `/gamemode creative X`。
 
 **服务器重启后任务丢了？**
-先确认投影文件仍在 `config/carpet_litematica_ai/schematics/`，然后生成同维度假人并执行 `/fakeplayerprint resume <假人>`。任务保存在 `world/carpet_litematica_ai/tasks.json`；已完成方块以世界状态为准重新核对。关服或崩溃前的最后几 tick 不保证已落盘。
+先确认投影文件仍在服务端根目录 `schematics/` 或兼容目录 `config/carpet_litematica_ai/schematics/`，然后生成同维度假人并执行 `/fakeplayerprint resume <假人>`。任务保存在 `world/carpet_litematica_ai/tasks.json`；已完成方块以世界状态为准重新核对。关服或崩溃前的最后几 tick 不保证已落盘。
 
 **想看进度/耗时，或者像 GUI 一样操作？**
 `/fakeplayerprint preview [假人]` 做只读预检；`/fakeplayerprint status <假人>` 查看速度与剩余时间；`/fakeplayerprint gui <假人>` 显示可点击按钮。ActionBar HUD 由规则 `fakeplayerPrinterShowHud` 控制。
@@ -431,7 +447,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 当前进度
 
-这是 `0.0.10-beta` 测试版本，在 `0.0.9-beta` 基础上重新规范四级脚手架（建筑步行 → ≤16 格接入塔 → ≤48 格外侧作业塔 → 窄竖井禁止）、接入塔跨层保留/原地加高，并加入防跌死坑、窄道降速、单 tick 寻路/流体预算、4×4×4 不可达负缓存和失败退避。`0.0.10-beta` 已在无头开发服验证：10×10×21 五层楼板塔 500/500（接入塔 5→10→15 格、最终 HARD=0/SOFT=0）、1 格宽 2 格高低矮走廊完成、2 格深 1×1 死坑不跳入、9×9×9 密封区域压力测试（MSPT 平均约 17.9ms、P95 56.3ms、P99 191.6ms，日志 7 条）。0.0.9 的雪地/协作/流体实现仍保留，但本轮未逐项重跑其全部回归。详细记录见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+这是 `0.0.13-beta` 测试版本。0.0.13 支持直读 Litematica `schematics/` 目录与旧目录兼容，新增仿 Litematica 四分页客户端面板、在线假人/宿主选择器和投影搜索分页，并修复高层接入塔停在 2–3 层与跨层铁轨卡层问题。0.0.12 新增可选客户端快捷操作面板；0.0.11 修复 `DEFERRED_REACH` 多次延后导致 `LAYER_ASC`/协作假人层屏障卡层的死锁；0.0.10 在 `0.0.9-beta` 基础上重新规范四级脚手架（建筑步行 → ≤16 格接入塔 → ≤48 格外侧作业塔 → 窄竖井禁止）、接入塔跨层保留/原地加高，并加入防跌死坑、窄道降速、单 tick 寻路/流体预算、4×4×4 不可达负缓存和失败退避。`0.0.10-beta` 已在无头开发服验证：10×10×21 五层楼板塔 500/500（接入塔 5→10→15 格、最终 HARD=0/SOFT=0）、1 格宽 2 格高低矮走廊完成、2 格深 1×1 死坑不跳入、9×9×9 密封区域压力测试（MSPT 平均约 17.9ms、P95 56.3ms、P99 191.6ms，日志 7 条）。0.0.9 的雪地/协作/流体实现仍保留，但本轮未逐项重跑其全部回归。详细记录见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ### 已知限制
 
@@ -449,8 +465,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 12. **流体缓存不是全局事务**：任务自身的放置/破坏、脚手架变化和玩家破坏事件会使附近缓存 dirty；其它模组或命令直接 `setBlock` 的外部修改可能不会被立即感知，必要时重启任务。
 13. **不是完整 Baritone**：没有实现自由挖掘隧道、鞘翅、矿物扫描等与投影打印无关的功能。
 14. **直接服务端放置**：不保证兼容禁止直接 `setBlock` 的反作弊服务器。
-15. **界面语言**：规则名称/描述提供中英双语；自定义命令输出目前为中文。
-16. **HUD 是 ActionBar 文本**：`gui` 也只是聊天面板，不是独立 GUI 窗口；ActionBar 只发给同维度真实玩家和主控假人，RCON/控制台看不到。
+15. **界面语言**：规则名称/描述提供中英双语；自定义命令输出和客户端快捷面板按钮目前为中文。
+16. **HUD / GUI**：HUD 是 ActionBar 文本；服务端 `/fakeplayerprint gui` 是聊天面板；0.0.12 的快捷面板是可选客户端独立 Screen（客户端安装同版本后可用），当前仅完成编译打包，尚未在真实客户端逐项点测。ActionBar 只发给同维度真实玩家和主控假人，RCON/控制台看不到。
 17. **子区域模式只处理选区内目标**：不会校验/清理选区外方块，最终校验也只检查选区内目标。
 18. **选区是服务器全局的**：所有操作者共用当前选区；多人同时框选会互相覆盖。
 19. **NEAREST_FIRST / CLUSTER_BFS 不做逐层校验**：它们是全局顺序，只做最终全量校验；需要逐层校验请使用 LAYER_ASC。
@@ -462,7 +478,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 - 更完整的 Baritone Movement 子集（自由挖掘隧道、鞘翅、矿物扫描等）
 - 服务器启动后自动恢复任务，以及更完整的已完成位置快照
-- 真正的客户端 GUI 屏幕、BossBar 多任务面板
+- 更多客户端 GUI 功能（任务列表、投影浏览、批量操作等）与 BossBar 多任务面板
 - 覆盖更多 BlockEntity/物品组件类型与模组数据
 - 更细粒度的补给容器搜索与库存去重
 - 全局方块变化事件驱动的流体缓存失效
@@ -486,8 +502,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 发布产物：
 
-- `build/libs/carpet_litematica_ai-0.0.10-beta.jar`
-- `build/libs/carpet_litematica_ai-0.0.10-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.13-beta.jar`
+- `build/libs/carpet_litematica_ai-0.0.13-beta-sources.jar`
 
 `libs/carpet.jar` 只用于编译和开发服，不会打进模组 jar。项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment `1.21.11:2025.12.20`。
 

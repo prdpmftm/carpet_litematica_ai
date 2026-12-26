@@ -824,7 +824,11 @@ public final class PrinterJob {
                 Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
                 if (mismatch == null) {
                     satisfied = true;
-                } else if (mismatch.kind() == Mismatch.Kind.SOFT) {
+                } else if (mismatch.kind() == Mismatch.Kind.SOFT
+                        || (target.state() != null && RailSupport.isRail(target.state())
+                        && actual.getBlock() == target.state().getBlock()
+                        && !RailSupport.shapeMatches(actual, target.state())
+                        && hasUnbuiltCrossLayerNeighbor(world))) {
                     softSatisfied = true;
                 }
             }
@@ -2526,7 +2530,8 @@ public final class PrinterJob {
                     if (target != null && target.state() != null && RailSupport.isRail(target.state())) {
                         BlockPos world = schematic.toWorld(anchor, target);
                         if (level.isLoaded(world)
-                                && level.getBlockState(world).getBlock() == target.state().getBlock()) {
+                                && (level.getBlockState(world).getBlock() == target.state().getBlock()
+                                || (level.getBlockState(world).isAir() && hasUnbuiltCrossLayerNeighbor(world)))) {
                             // 同类铁轨仅形状受跨层邻居影响：先标记 SOFT 放行下一层，最终验收时统一锁定精确 shape
                             setWait(rel, WaitKind.SOFT, "铁轨形状受跨层影响，将在后续层与最终校验修正");
                             continue;
@@ -2638,7 +2643,11 @@ public final class PrinterJob {
                 }
                 if (!hardBlocked.isEmpty()) {
                     reason.append("；无法还原 ").append(hardBlocked.size()).append(" 项");
+                    String blockedReason = hardBlocked.get(first.relativePos());
+                    if (blockedReason != null) reason.append("（").append(blockedReason).append("）");
                 }
+                WaitInfo firstWait = waitReasons.get(first.relativePos());
+                if (firstWait != null) reason.append("；等待原因：").append(firstWait.message());
                 finish(State.BLOCKED, reason.toString());
             } else {
                 verifyAfterTick = tickCount + 5;
