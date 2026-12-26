@@ -39,6 +39,10 @@ public final class PrinterQuickScreen extends Screen {
     private int panelWidth;
     private int panelHeight;
 
+    public PrinterQuickScreen() {
+        this(null);
+    }
+
     public PrinterQuickScreen(Screen parent) {
         super(Component.literal("Carpet Litematica AI - 快捷控制"));
         this.parent = parent;
