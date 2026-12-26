@@ -1137,9 +1137,9 @@ public final class PrinterJob {
      */
     private List<BlockPos> findAccessCandidates(ServerPlayer player, BlockPos targetWorld, boolean sameLevelOnly) {
         BlockPos feet = player.blockPosition();
-        if (targetWorld.getY() - feet.getY() < 4) return List.of();
+        if (targetWorld.getY() - feet.getY() < 3) return List.of();
         int minY = feet.getY() + 2;
-        int maxY = Math.min(feet.getY() + ScaffoldManager.MAX_ACCESS_HEIGHT, targetWorld.getY());
+        int maxY = Math.min(feet.getY() + ScaffoldManager.MAX_TOWER_HEIGHT, targetWorld.getY());
         if (minY > maxY) return List.of();
         List<BlockPos> candidates = new ArrayList<>();
         for (int dx = -8; dx <= 8; dx++) {
@@ -1156,9 +1156,13 @@ public final class PrinterJob {
                 }
             }
         }
+        // 优先选择最接近目标层高度的楼板接入点（高楼层优先），避免一直停留在 2~3 层不继续往上爬
         candidates.sort((a, b) -> {
-            int cmp = Integer.compare(a.getY(), b.getY());
+            int cmp = Integer.compare(Math.abs(targetWorld.getY() - a.getY()),
+                    Math.abs(targetWorld.getY() - b.getY()));
             if (cmp != 0) return cmp;
+            int highFirst = Integer.compare(b.getY(), a.getY());
+            if (highFirst != 0) return highFirst;
             return Double.compare(a.distSqr(feet), b.distSqr(feet));
         });
         return candidates;
@@ -1170,19 +1174,19 @@ public final class PrinterJob {
         BlockTarget target = schematic.targets().get(rel);
         if (target == null || target.state() == null || target.fluid() || target.skipPlacement()) return false;
         if (!level.getBlockState(support).is(target.state().getBlock())) return false;
-        // 只接受楼板/平台边缘，不接受一格宽的墙顶接入点；否则会反复从墙上掉回地面。
+        // 接受楼板边缘、走道与转角（至少 2 个相邻实心块），避免把高层窄平台全部拒之门外
         int solidNeighbors = 0;
         for (Direction direction : Direction.Plane.HORIZONTAL) {
             BlockPos side = support.relative(direction);
             if (!level.isLoaded(side)) continue;
             if (!level.getBlockState(side).getCollisionShape(level, side).isEmpty()) solidNeighbors++;
         }
-        return solidNeighbors >= 3;
+        return solidNeighbors >= 2;
     }
 
     /**
      * Level 1 主动接入：目标比假人高出一层以上，且目标层已有可走的建筑地板时，
-     * 先回收失去作用的旧塔，改搭短接入塔登上去，避免先在低处砌墙把入口封死。
+     * 先回收失去作用的旧塔，改搭接入塔登上去，避免先在低处砌墙把入口封死或停在 3 层以下。
      */
     private boolean tryProactiveAccess(BlockPos rel, ServerPlayer player, BlockPos world) {
         if (!PrinterSettings.allowScaffold() || scaffolds.isTearingDown()) return false;
@@ -1238,7 +1242,7 @@ public final class PrinterJob {
         if (!scaffolds.isIdle()) return false;
         int tried = 0;
         for (BlockPos accessFeet : candidates) {
-            if (tried++ >= 2) break;
+            if (tried++ >= 4) break;
             if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet,
                     pos -> {
                         BlockPos relPos = schematic.toRelative(anchor, pos);
@@ -1385,13 +1389,29 @@ public final class PrinterJob {
                 setWait(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
                 continue;
             }
+            if (!finalizing && hasUnbuiltCrossLayerNeighbor(world)) {
+                // 上一层或下一层仍有未建好的相邻方块/铁轨影响本格铁轨形状：先放行推进到下一层，后续与最终验收再锁定形状
+                railFixAttempts.remove(rel);
+                setWait(rel, WaitKind.SOFT, "铁轨形状受跨层邻居影响，将在后续层与最终校验时修正");
+                continue;
+            }
             int attempts = railFixAttempts.merge(rel, 1, Integer::sum);
             if (attempts > MAX_RAIL_FIX_ATTEMPTS) {
                 railFixAttempts.remove(rel);
-                markBlocking(rel, "铁轨形状反复被邻居改写");
+                if (!finalizing) {
+                    setWait(rel, WaitKind.SOFT, "铁轨形状暂被邻居改写，已延后至后续层与最终校验修正");
+                } else {
+                    markBlocking(rel, "铁轨形状反复被邻居改写");
+                }
                 continue;
             }
-            if (level.setBlock(world, placementState(target), Block.UPDATE_ALL)) {
+            BlockState expectedRail = placementState(target);
+            int railFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+            boolean updated = level.setBlock(world, expectedRail, railFlags);
+            if (level.getBlockState(world) != expectedRail) {
+                updated = level.setBlock(world, expectedRail, railFlags) || updated;
+            }
+            if (updated || level.getBlockState(world) == expectedRail) {
                 markWorldChanged(world);
                 verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
                 scheduleRailChecks(rel, world, target);
@@ -1399,6 +1419,24 @@ public final class PrinterJob {
                 markBlocking(rel, "服务器拒绝修正铁轨形状");
             }
         }
+    }
+
+    /** 检查 world 上一层或下一层周围是否存在尚未满足的投影目标（例如影响铁轨坡度/拐弯的跨层方块）。 */
+    private boolean hasUnbuiltCrossLayerNeighbor(BlockPos world) {
+        for (int dy : new int[]{-1, 1}) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    BlockPos nWorld = world.offset(dx, dy, dz);
+                    BlockPos nRel = schematic.toRelative(anchor, nWorld);
+                    if (nRel == null || !scopedTargets.contains(nRel)) continue;
+                    BlockTarget nTarget = schematic.targets().get(nRel);
+                    if (nTarget == null || nTarget.state() == null || nTarget.skipPlacement()) continue;
+                    if (!level.isLoaded(nWorld)) return true;
+                    if (!isTargetSatisfied(nTarget, nWorld, level.getBlockState(nWorld))) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** 记录需要阻止层推进的目标，并只在新阻塞时广播一次坐标与原因。 */
@@ -2481,9 +2519,24 @@ public final class PrinterJob {
 
         if (hard > 0) {
             if (layerVerifyFailures >= 3) {
+                boolean hasRealBlock = false;
                 for (Mismatch mismatch : hardList) {
-                    markBlocking(mismatch.relativePos(), "逐层校验连续失败：" + mismatch.detail());
+                    BlockPos rel = mismatch.relativePos();
+                    BlockTarget target = schematic.targets().get(rel);
+                    if (target != null && target.state() != null && RailSupport.isRail(target.state())) {
+                        BlockPos world = schematic.toWorld(anchor, target);
+                        if (level.isLoaded(world)
+                                && level.getBlockState(world).getBlock() == target.state().getBlock()) {
+                            // 同类铁轨仅形状受跨层邻居影响：先标记 SOFT 放行下一层，最终验收时统一锁定精确 shape
+                            setWait(rel, WaitKind.SOFT, "铁轨形状受跨层影响，将在后续层与最终校验修正");
+                            continue;
+                        }
+                    }
+                    hasRealBlock = true;
+                    markBlocking(rel, "逐层校验连续失败：" + mismatch.detail());
                 }
+                if (hasRealBlock) return;
+                advanceLayer();
                 return;
             }
             layerVerifyFailures++;
@@ -2537,19 +2590,40 @@ public final class PrinterJob {
             return;
         }
 
-        if (!soft.isEmpty() && !finalSoftCorrected) {
-            // 最终验收前尝试把邻居/红石动态属性纠正一次；不消耗材料，只纠正已存在方块的状态
+        if (!finalSoftCorrected) {
+            // 最终验收前尝试把邻居/红石动态属性以及跨层延后的铁轨 shape 统一纠正一次（不消耗材料）
+            boolean correctedAny = false;
+            int railFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+            for (Mismatch mismatch : hard) {
+                BlockTarget target = schematic.targets().get(mismatch.relativePos());
+                if (target == null || target.state() == null || !RailSupport.isRail(target.state())) continue;
+                BlockPos world = schematic.toWorld(anchor, target);
+                if (level.isLoaded(world) && level.getBlockState(world).getBlock() == target.state().getBlock()) {
+                    level.setBlock(world, target.state(), railFlags);
+                    if (level.getBlockState(world) != target.state()) {
+                        level.setBlock(world, target.state(), railFlags);
+                    }
+                    correctedAny = true;
+                }
+            }
             for (Mismatch mismatch : soft) {
                 BlockTarget target = schematic.targets().get(mismatch.relativePos());
                 if (target == null || target.state() == null) continue;
                 BlockPos world = schematic.toWorld(anchor, target);
                 if (level.isLoaded(world) && level.getBlockState(world).getBlock() == target.state().getBlock()) {
-                    level.setBlock(world, target.state(), Block.UPDATE_ALL);
+                    if (RailSupport.isRail(target.state())) {
+                        level.setBlock(world, target.state(), railFlags);
+                    } else {
+                        level.setBlock(world, target.state(), Block.UPDATE_ALL);
+                    }
+                    correctedAny = true;
                 }
             }
             finalSoftCorrected = true;
-            verifyAfterTick = tickCount + 20;
-            return;
+            if (correctedAny) {
+                verifyAfterTick = tickCount + 20;
+                return;
+            }
         }
 
         if (!hard.isEmpty()) {
