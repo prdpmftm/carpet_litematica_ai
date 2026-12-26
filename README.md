@@ -3,21 +3,22 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.17--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.18--beta-orange?style=flat-square)
 
-**让 Carpet 假人看懂 `.litematic` 投影，在服务端自动寻路、搭脚手架、补货并协作施工。**
+**让 Carpet 假人看懂 `.litematic` 投影，在服务端自动寻路、搭脚手架、挖掘清场、补货并协作施工。**
 
 > - **服务端必需，客户端可选**：逻辑全部运行在服务端，不依赖 Litematica 或 Baritone 运行时代码；客户端装同版本 jar 可获得仿 Litematica 快捷控制面板（无额外网络包，兼容专用服与其它 Carpet 附加包）。
-> - **当前版本：`0.0.17-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+> - **当前版本：`0.0.18-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ---
 
 ## ✨ 核心特性
 
 - **📂 直读 Litematica 投影目录**：优先读取游戏/服务端根目录下的 `schematics/`（支持子目录），同时兼容 `config/carpet_litematica_ai/schematics/`，无需两处搬运文件。
-- **🎛️ 客户端快捷面板（可选）**：支持自定义快捷键（默认未绑定）或 `/fpui`、`/fakeplayerprintui` 打开仿 Litematica 的 4 分页面板（任务控制 / 投影选择 / 选区定位 / 规则配置），支持在线假人 `◀/▶` 切换、投影关键词搜索分页与一键加载。
-- **🤝 多假人连续分区协作**：`/fakeplayerprint join` 支持 2–8+ 假人协作同一投影，按长轴/2D 网格划分连续领地、共享目标与脚手架租约、自动防扎堆与掉线接管。
-- **🧭 服务端安全寻路与脚手架**：自动避开深坑/虚空边缘（边缘自动潜行防跌落、禁止跨虚空切角与跑酷）、优先沿已建楼板施工、高层自动搭接入塔/作业塔与水平桥，漏斗附近贴身回收脚手架。
+- **🎛️ 客户端快捷面板（可选）**：支持自定义快捷键（默认未绑定）或 `/fpui`、`/fakeplayerprintui` 打开仿 Litematica 的 4 分页面板（任务控制 / 投影选择 / 选区定位 / 规则配置），支持在线假人 `◀/▶` 切换、投影关键词搜索分页、一键清场与规则切换。
+- **⛏️ 生存拟真挖掘与受困脱困**：打印前自动自上而下清理投影空气区，也支持 `/fakeplayerprint clear` 独立/多假人分区清场；受阻或被困时自动挖除障碍（严禁破坏已完成投影与邻岩浆方块）；自动切背包最优工具、消耗耐久、低耐久保护与满包自动暂停提示。
+- **🤝 多假人连续分区协作**：`/fakeplayerprint join` 支持 2–8+ 假人协作同一投影（含清场与打印阶段），按长轴/2D 网格划分连续领地、共享目标与脚手架租约、自动防扎堆与掉线接管。
+- **🧭 服务端安全寻路与脚手架**：自动避开深坑/虚空边缘（边缘自动潜行防跌落、禁止跨虚空切角与跑酷）、支持水中上浮脱困、优先沿已建楼板施工、高层自动搭接入塔/作业塔与水平桥，漏斗附近贴身回收脚手架。
 - **🎯 精确方块与安全防护**：支持 `LAYER_ASC` / `NEAREST_FIRST` / `CLUSTER_BFS`、逐层校验、铁轨跨层形状锁定、含水方块两阶段水化、告示牌/容器/旗帜等 NBT 还原、流体扩散预演防冲毁与侦测器红石防误触发。
 - **📦 多补给点、潜影盒与持久化**：支持多补给点自动搜箱/木桶/潜影盒取料，支持选区对齐/子区裁剪、ActionBar HUD、打印前预览与重启后 `resume` 恢复。
 
@@ -36,17 +37,17 @@
 
 ## 🚀 快速上手
 
-1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.17-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板则同步放入客户端 `mods/`）。
+1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.18-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板则同步放入客户端 `mods/`）。
 2. **放好投影**：直接把 `.litematic` 放在 `schematics/` 目录即可（与 Litematica 共用）。
-3. **启动打印**：
-   - **快捷面板**：输入 `/fpui`（或在按键绑定中为 `Litematica AI 打印` 设置快捷键），选择投影与假人后点击 **生成假人 → 加载 → 脚下启动**。
+3. **启动打印 / 清场**：
+   - **快捷面板**：输入 `/fpui`（或在按键绑定中为 `Litematica AI 打印` 设置快捷键），选择投影与假人后点击 **生成假人 → 加载 → 脚下启动**（或点击 **选区挖掘清场 / 脚下清场**）。
    - **纯指令方式**：
      ```mcfunction
      /player Builder spawn
      /fakeplayerprint load my_build.litematic
      /fakeplayerprint start Builder ~ ~ ~
      ```
-4. **多假人协作（可选）**：再生成假人后执行 `/fakeplayerprint join Builder2 Builder` 即可自动分区协作。
+4. **多假人协作（可选）**：再生成假人后执行 `/fakeplayerprint join Builder2 Builder` 即可自动分区协作（打印与挖掘清场均支持）。
 5. **放置水/岩浆（默认关闭）**：若投影含水/岩浆源，需先执行 `/carpet fakeplayerPrinterAllowFluid true`（模组仍会自动模拟围堵，防止冲毁红石）。
 
 ---
@@ -57,8 +58,9 @@
 |---|---|
 | `/fpui` / `/fakeplayerprintui` | 打开客户端仿 Litematica 快捷控制面板（需客户端安装） |
 | `/fakeplayerprint load <file>` | 加载投影（支持 Tab 补全、中文、空格与子目录） |
-| `/fakeplayerprint start <假人> [x y z]` | 按选区或指定坐标（投影最小角）启动打印 |
-| `/fakeplayerprint join <假人> <主假人>` | 加入主假人的多假人协作任务 |
+| `/fakeplayerprint start <假人> [x y z]` | 按选区或指定坐标（投影最小角）启动打印（可自动先预清空气区） |
+| `/fakeplayerprint clear <假人> [x y z]` | 独立启动自上而下挖掘清场（投影空气区或 `pos1/pos2` 选区） |
+| `/fakeplayerprint join <假人> <主假人>` | 加入主假人的多假人协作打印或挖掘清场任务 |
 | `/fakeplayerprint pause / resume / stop <假人>` | 暂停、恢复（支持重启后读档恢复）或停止并清理脚手架 |
 | `/fakeplayerprint status [假人]` | 查看全局或单个假人的进度、等待/阻塞项与协作状态 |
 | `/fakeplayerprint preview [假人]` | 打印前只读预检（方块数、缺料、流体/红石风险与耗时） |
@@ -75,14 +77,18 @@
 常用修改示例：`/carpet fakeplayerPrinterAllowFluid true`、`/carpet fakeplayerPrinterBuildOrder NEAREST_FIRST`。
 
 <details>
-<summary>展开全部 19 项 Carpet 规则与默认值</summary>
+<summary>展开全部 23 项 Carpet 规则与默认值</summary>
 
 | 规则 | 默认值 | 说明 |
 |---|---:|---|
 | `fakeplayerPrinterEnabled` | `true` | 总开关 |
 | `fakeplayerPrinterAllowMove` | `true` | 允许行走、跳跃与前往补给点/脚手架 |
 | `fakeplayerPrinterAllowPlace` | `true` | 允许放置方块 |
-| `fakeplayerPrinterAllowBreak` | `true` | 允许破坏错误占位方块 |
+| `fakeplayerPrinterAllowBreak` | `true` | 允许破坏错误占位方块与挖掘清场 |
+| `fakeplayerPrinterPreClearAir` | `true` | 打印前自动由上至下清理投影空气区原有方块 |
+| `fakeplayerPrinterAutoDigEscape` | `true` | 寻路受阻或被困时自动挖除障碍非投影方块 |
+| `fakeplayerPrinterRealisticMining` | `true` | 生存拟真挖掘（自动切最优工具、渐进破坏、扣耐久、满包/低耐久暂停） |
+| `fakeplayerPrinterToolMinDurability` | `5` | 工具低耐久保护阈值（剩余耐久 ≤ 该值时停止使用并暂停提示） |
 | `fakeplayerPrinterAllowFluid` | **`false`** | 允许放置水/岩浆源（流体防冲毁模拟始终开启） |
 | `fakeplayerPrinterAllowScaffold` | `true` | 允许自动搭拆临时脚手架与脚手架桥 |
 | `fakeplayerPrinterAllowRestock` | `true` | 允许前往补给点（含潜影盒）自动补货 |

@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.0.18-beta
+
+### 新增
+
+- **生存拟真挖掘系统（`MiningHelper`）**：
+  - 自动从假人主背包 36 格挑选最合适工具并切入主手（按必需采集工具、挖掘速度与剩余耐久排序），按原版 `getDestroyProgress` 逐 tick 累积挖掘进度、播报破坏裂纹与挥手动画，支持工具附魔掉落物（时运/精准采集）直接入包并正常消耗耐久。
+  - 新增低耐久保护（`fakeplayerPrinterToolMinDurability`，默认 `5`，剩余耐久低于阈值自动停用并暂停广播，防止损坏附魔工具）与满包保护（主背包 36 格装不下掉落物时自动暂停并广播提示，清理背包或换工具后 `/fakeplayerprint resume` 继续）。
+- **投影空气区预清理与纯选区挖掘清场**：
+  - 开启 `fakeplayerPrinterPreClearAir`（默认 `true`）时，启动打印前会自动由上至下（`maxY → minY`）清理投影范围内本应为空气的原有方块，再自下而上逐层打印。
+  - 新增 `/fakeplayerprint clear <假人> [x y z]` 指令：已加载投影时仅清理投影空气区；未加载投影但已框选 `pos1/pos2` 时可全量挖空选区。
+  - 支持 `/fakeplayerprint join` 多假人连续空间分区协作挖掘（共享自上而下清场层屏障与目标租约）。
+- **障碍清理与受困脱困挖掘**：
+  - 开启 `fakeplayerPrinterAutoDigEscape`（默认 `true`）时，当假人寻路受阻（`NO_PATH`）、头顶低矮卡住或被围困时，会自动在交互距离内挖除阻碍路径的非投影方块脱困。
+  - 严格安全防护：绝不破坏已完成放置的投影方块、绝不挖自己脚下支撑格、绝不挖开毗邻岩浆的方块、绝不随意破坏投影外非空容器。
+- **快捷面板 `/fpui` 集成与新 Carpet 规则**：
+  - 任务页新增 `选区挖掘清场`、`脚下清场 (投影空气)` 快捷按钮；规则页新增 `预清空气`、`脱困挖掘`、`拟真挖掘`、`破坏权限` 一键开关。
+  - 新增 Carpet 规则：`fakeplayerPrinterPreClearAir`、`fakeplayerPrinterAutoDigEscape`、`fakeplayerPrinterRealisticMining`、`fakeplayerPrinterToolMinDurability`。
+
 ## 0.0.17-beta
 
 ### 修复

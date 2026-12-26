@@ -50,4 +50,12 @@ public final class PrinterSettings {
     public static int supplySearchRadius() {
         return Math.max(0, Math.min(8, PrinterRules.fakeplayerPrinterSupplySearchRadius));
     }
+
+    public static boolean preClearAir() { return PrinterRules.fakeplayerPrinterPreClearAir; }
+    public static boolean autoDigEscape() { return PrinterRules.fakeplayerPrinterAutoDigEscape; }
+    public static boolean realisticMining() { return PrinterRules.fakeplayerPrinterRealisticMining; }
+
+    public static int toolMinDurability() {
+        return Math.max(0, Math.min(100, PrinterRules.fakeplayerPrinterToolMinDurability));
+    }
 }

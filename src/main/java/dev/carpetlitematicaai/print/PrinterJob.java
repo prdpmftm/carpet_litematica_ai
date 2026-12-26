@@ -170,6 +170,28 @@ public final class PrinterJob {
     private SupplyPointManager.SupplyPoint restockSupply;
     private int restockRetryAfter = 0;
 
+    private final boolean clearOnly;
+    private final int clearMinX;
+    private final int clearMaxX;
+    private final int clearMinY;
+    private final int clearMaxY;
+    private final int clearMinZ;
+    private final int clearMaxZ;
+    private boolean preClearing;
+    private int clearLayer;
+    private BlockPos activeClearTarget;
+    private int activeClearSinceTick = 0;
+    private final Set<BlockPos> clearSkipped = new HashSet<>();
+    private final Map<BlockPos, Integer> clearRetryAfter = new HashMap<>();
+    private final Map<BlockPos, Integer> clearFailAttempts = new HashMap<>();
+    private int clearMinedCount = 0;
+
+    private BlockPos escapeDigTarget;
+    private int escapeDigSinceTick = 0;
+    private final Map<BlockPos, Integer> escapeDigCooldown = new HashMap<>();
+    private int escapeMinedCount = 0;
+    private final MiningHelper.Session mining = new MiningHelper.Session();
+
     private ServerPlayer navigatorPlayer;
     private ServerNavigator navigator;
     private final ScaffoldManager scaffolds = new ScaffoldManager();
@@ -201,11 +223,17 @@ public final class PrinterJob {
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip) {
-        this(playerName, schematic, redstone, level, anchor, regionClip, null);
+        this(playerName, schematic, redstone, level, anchor, regionClip, null, false);
     }
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip, CollabTaskContext collab) {
+        this(playerName, schematic, redstone, level, anchor, regionClip, collab, collab != null && collab.clearOnly());
+    }
+
+    public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
+                      ServerLevel level, BlockPos anchor, RegionClip regionClip,
+                      CollabTaskContext collab, boolean clearOnly) {
         this.server = level.getServer();
         this.level = level;
         this.playerName = playerName;
@@ -214,6 +242,7 @@ public final class PrinterJob {
         this.anchor = anchor.immutable();
         this.regionClip = regionClip;
         this.collab = collab;
+        this.clearOnly = clearOnly;
         this.fluidCache = collab != null ? collab.fluidCache() : new FluidFlowCache();
         LinkedHashSet<BlockPos> scoped = new LinkedHashSet<>();
         for (BlockTarget target : schematic.targets().values()) {
@@ -239,10 +268,22 @@ public final class PrinterJob {
         this.firstScopedLayer = maxLayer < 0 ? 0 : minLayer;
         this.lastScopedLayer = maxLayer;
         this.currentLayer = this.firstScopedLayer;
+
+        this.clearMinX = regionClip != null ? regionClip.minLocal().getX() : 0;
+        this.clearMaxX = regionClip != null ? regionClip.maxLocal().getX() : Math.max(0, schematic.sizeX() - 1);
+        this.clearMinY = regionClip != null ? regionClip.minLocal().getY() : 0;
+        this.clearMaxY = regionClip != null ? regionClip.maxLocal().getY() : Math.max(0, schematic.sizeY() - 1);
+        this.clearMinZ = regionClip != null ? regionClip.minLocal().getZ() : 0;
+        this.clearMaxZ = regionClip != null ? regionClip.maxLocal().getZ() : Math.max(0, schematic.sizeZ() - 1);
+        this.clearLayer = this.clearMaxY;
+        this.preClearing = clearOnly || (PrinterSettings.preClearAir() && PrinterSettings.allowBreak());
+
         this.scheduler = new BuildScheduler(schematic, scoped);
         this.scaffolds.setBlockChangeListener(this::markWorldChanged);
         if (collab != null) {
-            this.currentLayer = Math.max(firstScopedLayer, Math.min(collab.sharedLayer(), lastScopedLayer));
+            this.currentLayer = Math.max(firstScopedLayer, Math.min(collab.sharedLayer(), Math.max(firstScopedLayer, lastScopedLayer)));
+            this.preClearing = collab.preClearing();
+            this.clearLayer = Math.max(clearMinY, Math.min(collab.sharedClearLayer(), clearMaxY));
             this.scaffolds.setCollab(collab, playerName);
         }
         this.verifyAfterTick = 5;
@@ -261,8 +302,16 @@ public final class PrinterJob {
     public int lastScopedLayer() { return lastScopedLayer; }
     public FluidFlowCache fluidCache() { return fluidCache; }
     public CollabTaskContext collab() { return collab; }
+    public boolean clearOnly() { return clearOnly; }
+    public boolean preClearing() { return preClearing; }
+    public int clearLayer() { return clearLayer; }
+    public int clearMinY() { return clearMinY; }
+    public int clearMaxY() { return clearMaxY; }
+    public BlockPos activeClearTarget() { return activeClearTarget; }
     public BlockPos activeTarget() { return activeTarget; }
     public BlockPos activeWorldTarget() {
+        if (escapeDigTarget != null) return escapeDigTarget;
+        if (activeClearTarget != null) return anchor.offset(activeClearTarget);
         if (activeTarget == null) return null;
         BlockTarget target = schematic.targets().get(activeTarget);
         return target == null ? null : schematic.toWorld(anchor, target);
@@ -277,6 +326,7 @@ public final class PrinterJob {
     public boolean finalizing() { return finalizing; }
     public int placedCount() { return placedCount; }
     public int brokenCount() { return brokenCount; }
+    public int clearMinedCount() { return clearMinedCount; }
     public int scopedPlacementTotal() { return scopedPlacementTotal; }
 
     /** 恢复的任务使用保存时的构建顺序；新任务跟随 Carpet 规则。 */
@@ -294,8 +344,10 @@ public final class PrinterJob {
         this.fluidCache = context.fluidCache();
         this.scaffolds.setCollab(context, playerName);
         this.scaffolds.setBlockChangeListener(this::markWorldChanged);
+        this.preClearing = context.preClearing();
+        this.clearLayer = Math.max(clearMinY, Math.min(context.sharedClearLayer(), clearMaxY));
         if (!finalizing && buildOrder().usesLayers() && currentLayer < context.sharedLayer()) {
-            currentLayer = Math.min(context.sharedLayer(), lastScopedLayer);
+            currentLayer = Math.min(context.sharedLayer(), Math.max(firstScopedLayer, lastScopedLayer));
             layerVerifyFailures = 0;
             verifyAfterTick = tickCount;
             softPending.clear();
@@ -305,6 +357,8 @@ public final class PrinterJob {
         collabLastPosition = null;
         if (activeTarget != null) {
             context.tryClaimTarget(this, activeTarget);
+        } else if (activeClearTarget != null) {
+            context.tryClaimTarget(this, activeClearTarget);
         }
         collabStalled = false;
         collabWaitingFor = "";
@@ -430,6 +484,9 @@ public final class PrinterJob {
         this.lastVerificationSummary = verification == null || verification.isBlank()
                 ? "尚未校验" : verification;
         this.finalizing = wasFinalizing;
+        if (wasFinalizing || placed > 0 || layer > firstScopedLayer) {
+            this.preClearing = false;
+        }
         if (wasFinalizing) {
             this.currentLayer = schematic.sizeY();
         } else {
@@ -517,6 +574,16 @@ public final class PrinterJob {
     }
 
     public String hudLine() {
+        String speedText = hudSpeed > 0.02 ? String.format(java.util.Locale.ROOT, "%.2f 方块/秒", hudSpeed) : "速度计算中";
+        if (preClearing && (state == State.RUNNING || state == State.PAUSED)) {
+            int clearWorldY = anchor.getY() + Math.max(clearMinY, Math.min(clearLayer, clearMaxY));
+            String modeLabel = clearOnly ? "挖掘清场" : "预清空气";
+            return playerName + " | " + modeLabel + " | " + stateName()
+                    + " | 已挖 " + clearMinedCount + " 格 | Y=" + clearWorldY + " | " + speedText;
+        }
+        if (clearOnly) {
+            return playerName + " | 挖掘清场 | " + stateName() + " | 共挖 " + clearMinedCount + " 格";
+        }
         int total = Math.max(1, scopedPlacementTotal);
         int done = Math.max(0, Math.min(scopedPlacementTotal, placedCount));
         int percent = scopedPlacementTotal == 0 ? 100 : (int) Math.round(done * 100.0 / total);
@@ -526,10 +593,9 @@ public final class PrinterJob {
         } else if (!buildOrder().usesLayers()) {
             layerText = "全局顺序";
         } else {
-            layerText = "第 " + (Math.min(currentLayer, schematic.sizeY() - 1) + 1) + "/" + schematic.sizeY()
-                    + " 层 Y=" + (anchor.getY() + Math.min(currentLayer, schematic.sizeY() - 1));
+            layerText = "第 " + (Math.min(currentLayer, Math.max(0, schematic.sizeY() - 1)) + 1) + "/" + schematic.sizeY()
+                    + " 层 Y=" + (anchor.getY() + Math.min(currentLayer, Math.max(0, schematic.sizeY() - 1)));
         }
-        String speedText = hudSpeed > 0.02 ? String.format(java.util.Locale.ROOT, "%.2f 方块/秒", hudSpeed) : "速度计算中";
         int remaining = Math.max(0, scopedPlacementTotal - placedCount);
         String eta = hudSpeed > 0.05
                 ? "剩余 约 " + ProgressEstimator.formatDuration(remaining / hudSpeed)
@@ -546,18 +612,39 @@ public final class PrinterJob {
         if (state != State.RUNNING) return false;
         state = State.PAUSED;
         stopNavigation();
+        mining.clear(level, navigatorPlayer);
         if (collab != null) {
             collab.releaseAllTargets(this);
             activeTarget = null;
+            activeClearTarget = null;
         }
+        escapeDigTarget = null;
         return true;
     }
 
     public boolean resume() {
         if (state != State.PAUSED) return false;
         state = State.RUNNING;
+        playerIssue = "";
+        terminalReason = "";
         verifyAfterTick = Math.max(verifyAfterTick, tickCount + 5);
         return true;
+    }
+
+    private void pauseForMiningIssue(ServerPlayer player, String reason) {
+        stopNavigation();
+        mining.clear(level, player);
+        if (collab != null) collab.releaseAllTargets(this);
+        activeTarget = null;
+        activeClearTarget = null;
+        escapeDigTarget = null;
+        state = State.PAUSED;
+        playerIssue = reason;
+        terminalReason = reason;
+        String msg = "Carpet Litematica AI：假人 " + playerName + " 已暂停挖掘：" + reason
+                + "（清理背包或更换工具后使用 /fakeplayerprint resume " + playerName + " 继续）";
+        CarpetLitematicaAiMod.LOGGER.warn(msg);
+        server.getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
     }
 
     public void notifyBlockChange(BlockPos pos) {
@@ -611,15 +698,20 @@ public final class PrinterJob {
 
     public void forceStop() {
         stopNavigation();
+        mining.clear(level, navigatorPlayer);
         cleanupScaffolds();
         releaseTickets();
         leaveCollab();
+        activeTarget = null;
+        activeClearTarget = null;
+        escapeDigTarget = null;
         state = State.BLOCKED;
         terminalReason = "已停止";
     }
 
     public void shutdown() {
         stopNavigation();
+        mining.clear(level, navigatorPlayer);
         cleanupScaffolds();
         releaseTickets();
         leaveCollab();
@@ -672,7 +764,8 @@ public final class PrinterJob {
         ServerPathfinder.setSoftObstacles(collab == null ? Set.of() : collab.softObstacles(this));
         tickCollab(fake);
 
-        if (activeTarget == null && scaffolds.hasPlan() && !scaffolds.isReady()) {
+        if (activeTarget == null && activeClearTarget == null && escapeDigTarget == null
+                && scaffolds.hasPlan() && !scaffolds.isReady()) {
             scaffolds.tick(level, player, navigator);
             return;
         }
@@ -685,6 +778,14 @@ public final class PrinterJob {
         }
         if (restockItem != null) {
             tickRestock(fake);
+            return;
+        }
+        if (escapeDigTarget != null) {
+            tickEscapeDig(fake);
+            return;
+        }
+        if (preClearing) {
+            tickPreClear(fake);
             return;
         }
         if (activeTarget != null) {
@@ -703,8 +804,14 @@ public final class PrinterJob {
     private void tickCollab(ServerPlayer player) {
         if (collab == null) return;
         long now = level.getGameTime();
+        if (preClearing && !collab.preClearing()) {
+            finishPreClear();
+        } else if (preClearing && clearLayer > collab.sharedClearLayer()) {
+            clearLayer = Math.max(clearMinY, collab.sharedClearLayer());
+            clearRetryAfter.clear();
+        }
         if (!finalizing && buildOrder().usesLayers() && currentLayer < collab.sharedLayer()) {
-            currentLayer = Math.min(collab.sharedLayer(), lastScopedLayer);
+            currentLayer = Math.min(collab.sharedLayer(), Math.max(firstScopedLayer, lastScopedLayer));
             layerVerifyFailures = 0;
             verifyAfterTick = tickCount;
             softPending.clear();
@@ -717,13 +824,20 @@ public final class PrinterJob {
                 yieldActiveForCollab("协作租约已失效", true);
                 return;
             }
+        } else if (activeClearTarget != null) {
+            if (!collab.refreshTarget(this, activeClearTarget)) {
+                mining.clear(level, player);
+                activeClearTarget = null;
+                stopNavigation();
+                return;
+            }
         }
         if (collabLastProgressAt <= 0) collabLastProgressAt = now;
         Vec3 position = new Vec3(player.getX(), player.getY(), player.getZ());
         int scaffoldBlocks = scaffolds.blocksBuilt();
         boolean moved = collabLastPosition == null || position.distanceToSqr(collabLastPosition) > 0.0025;
         boolean progress = moved || placedCount != collabLastPlaced || brokenCount != collabLastBroken
-                || scaffoldBlocks != collabLastScaffoldBlocks;
+                || scaffoldBlocks != collabLastScaffoldBlocks || mining.isActive();
         if (progress) {
             collabLastProgressAt = now;
             collabStalled = false;
@@ -1836,10 +1950,16 @@ public final class PrinterJob {
                         CarpetLitematicaAiMod.LOGGER.debug("搭桥尝试失败（目标相对高度 {}）：{}；桥接错误：{}",
                                 targetDy, towerError, bridgeError);
                     }
+                    if (tryStartEscapeDig(player, world)) {
+                        return;
+                    }
                     String error = towerError;
                     if (error == null || error.isBlank()) error = bridgeError;
                     String detail = (navReason == null || navReason.isBlank()) ? "无法到达" : navReason;
                     deferReach(rel, player, detail + "，且脚手架不可用：" + (error == null ? "未知原因" : error));
+                    return;
+                }
+                if (tryStartEscapeDig(player, world)) {
                     return;
                 }
                 deferReach(rel, player, (navReason == null || navReason.isBlank())
@@ -1859,6 +1979,9 @@ public final class PrinterJob {
                     return;
                 }
                 if (stepStatus == ServerNavigator.Status.NO_PATH) {
+                    if (tryStartEscapeDig(player, world)) {
+                        return;
+                    }
                     deferReach(rel, player, "目标占据当前站位且无法让位");
                     return;
                 }
@@ -1867,21 +1990,37 @@ public final class PrinterJob {
 
         navigator.stop();
         if (obstacle) {
-            String error = breakBlock(player, world);
-            if (error != null) {
-                abortActive(rel, WaitKind.HARD, error);
+            MiningHelper.TickResult mineResult = mining.tickMine(level, player, world);
+            if (mineResult.status() == MiningHelper.Status.IN_PROGRESS) {
+                activeSinceTick = tickCount;
                 return;
             }
-            brokenCount++;
-            actionCount++;
-            targetAttempts.merge(rel, 1, Integer::sum);
-            cooldown = PrinterSettings.placeDelayTicks();
-            layerVerifyFailures = 0;
-            verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
-            activeSinceTick = tickCount;
-            if (targetAttempts.getOrDefault(rel, 0) > MAX_ACTIONS_PER_TARGET) {
-                hardBlocked.put(rel, "重复放置/破坏超过 " + MAX_ACTIONS_PER_TARGET + " 次仍未稳定");
-                abortActive(rel, WaitKind.HARD, "目标反复失败");
+            if (mineResult.shouldPause()) {
+                pauseForMiningIssue(player, mineResult.message());
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.UNBREAKABLE) {
+                hardBlocked.put(rel, mineResult.message());
+                abortActive(rel, WaitKind.HARD, mineResult.message());
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.ERROR) {
+                abortActive(rel, WaitKind.HARD, mineResult.message());
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.BROKEN) {
+                markWorldChanged(world);
+                brokenCount++;
+                actionCount++;
+                targetAttempts.merge(rel, 1, Integer::sum);
+                cooldown = PrinterSettings.placeDelayTicks();
+                layerVerifyFailures = 0;
+                verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
+                activeSinceTick = tickCount;
+                if (targetAttempts.getOrDefault(rel, 0) > MAX_ACTIONS_PER_TARGET) {
+                    hardBlocked.put(rel, "重复放置/破坏超过 " + MAX_ACTIONS_PER_TARGET + " 次仍未稳定");
+                    abortActive(rel, WaitKind.HARD, "目标反复失败");
+                }
             }
         } else {
             String error = waterloggedPhase == WaterloggedPlacement.Phase.WATERLOG
@@ -1970,6 +2109,7 @@ public final class PrinterJob {
         if (collab != null) collab.releaseTarget(this, rel);
         activeTarget = null;
         proactiveAccessTarget = null;
+        mining.clear(level, navigatorPlayer);
         stopNavigation();
         nextSelectionScanTick = 0;
         setWait(rel, kind, message);
@@ -2018,6 +2158,421 @@ public final class PrinterJob {
                     playerName, rel.toShortString(), attempts, msg);
         }
         abortActive(rel, WaitKind.DEFERRED_REACH, "暂时不可达：" + msg);
+    }
+
+    // ------------------------------------------------------------------
+    // 投影空气区预清理 / 区域挖掘（自上而下，支持多假人分区协作）
+    // ------------------------------------------------------------------
+
+    private void tickPreClear(ServerPlayer player) {
+        if (!PrinterSettings.allowBreak()) {
+            if (clearOnly) {
+                stopNavigation();
+                mining.clear(level, player);
+                playerIssue = "破坏权限关闭（fakeplayerPrinterAllowBreak=false）";
+                return;
+            }
+            finishPreClear();
+            return;
+        }
+        if (!clearOnly && !PrinterSettings.preClearAir()) {
+            finishPreClear();
+            return;
+        }
+        if (clearLayer < clearMinY) {
+            finishPreClear();
+            return;
+        }
+
+        if (activeClearTarget != null) {
+            BlockPos rel = activeClearTarget;
+            BlockPos world = anchor.offset(rel);
+            if (!level.isLoaded(world)) {
+                ensureChunk(world);
+                return;
+            }
+            BlockState actual = level.getBlockState(world);
+            if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) {
+                mining.clear(level, player);
+                if (collab != null) collab.releaseTarget(this, rel);
+                activeClearTarget = null;
+                clearFailAttempts.remove(rel);
+                return;
+            }
+            if (actual.getDestroySpeed(level, world) < 0.0f) {
+                mining.clear(level, player);
+                if (collab != null) collab.releaseTarget(this, rel);
+                clearSkipped.add(rel);
+                activeClearTarget = null;
+                return;
+            }
+            if (tickCount - activeClearSinceTick > ACTIVE_STALL_TIMEOUT) {
+                deferClearTarget(rel, player);
+                return;
+            }
+            if (collab != null && !collab.ownsTarget(this, rel) && !collab.tryClaimTarget(this, rel)) {
+                mining.clear(level, player);
+                activeClearTarget = null;
+                stopNavigation();
+                return;
+            }
+
+            if (scaffolds.hasPlan() && !scaffolds.isReady()) {
+                scaffolds.tick(level, player, navigator);
+                return;
+            }
+
+            if (!canInteractNow(world)) {
+                if (!PrinterSettings.allowMove()) {
+                    deferClearTarget(rel, player);
+                    return;
+                }
+                ServerNavigator.Status status = navigator.tickTowards(level, world);
+                if (status == ServerNavigator.Status.NO_PATH) {
+                    if (ServerPathfinder.lastSearchBudgetLimited()) {
+                        return;
+                    }
+                    if (tryStartEscapeDig(player, world)) {
+                        return;
+                    }
+                    if (PrinterSettings.allowScaffold() && scaffolds.isIdle()
+                            && world.getY() > player.blockPosition().getY() + 2) {
+                        if (scaffolds.startToward(level, player, navigator, world, pos -> {
+                            BlockPos relPos = schematic.toRelative(anchor, pos);
+                            return relPos != null && scopedTargets.contains(relPos);
+                        })) {
+                            navigator.stop();
+                            return;
+                        }
+                    }
+                    deferClearTarget(rel, player);
+                    return;
+                }
+                if (status != ServerNavigator.Status.ARRIVED) return;
+            }
+
+            navigator.stop();
+            MiningHelper.TickResult mineResult = mining.tickMine(level, player, world);
+            if (mineResult.status() == MiningHelper.Status.IN_PROGRESS) {
+                activeClearSinceTick = tickCount;
+                return;
+            }
+            if (mineResult.shouldPause()) {
+                pauseForMiningIssue(player, mineResult.message());
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.UNBREAKABLE) {
+                if (collab != null) collab.releaseTarget(this, rel);
+                clearSkipped.add(rel);
+                activeClearTarget = null;
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.ERROR) {
+                deferClearTarget(rel, player);
+                return;
+            }
+            if (mineResult.status() == MiningHelper.Status.BROKEN
+                    || mineResult.status() == MiningHelper.Status.ALREADY_CLEAR) {
+                if (mineResult.status() == MiningHelper.Status.BROKEN) {
+                    markWorldChanged(world);
+                    brokenCount++;
+                    clearMinedCount++;
+                    actionCount++;
+                    cooldown = PrinterSettings.placeDelayTicks();
+                }
+                if (collab != null) collab.releaseTarget(this, rel);
+                clearFailAttempts.remove(rel);
+                clearRetryAfter.remove(rel);
+                activeClearTarget = null;
+            }
+            return;
+        }
+
+        selectNextClearTarget(player);
+    }
+
+    private void selectNextClearTarget(ServerPlayer player) {
+        if (tickCount < nextSelectionScanTick) return;
+        BlockPos best = null;
+        int bestCollabRank = Integer.MAX_VALUE;
+        double bestReachBand = Double.MAX_VALUE;
+        double bestScore = Double.MAX_VALUE;
+        boolean anyUnloaded = false;
+        boolean anyLeasedByOther = false;
+        boolean anyCoolingDown = false;
+        Vec3 eye = player.getEyePosition();
+        double reachSq = ServerPathfinder.INTERACT_REACH * ServerPathfinder.INTERACT_REACH;
+
+        for (int x = clearMinX; x <= clearMaxX; x++) {
+            for (int z = clearMinZ; z <= clearMaxZ; z++) {
+                BlockPos rel = new BlockPos(x, clearLayer, z);
+                // 仅清理投影中本应为空气的位置（clearOnly 选区模式下 schematic.targets() 为空，即全区清理）
+                if (schematic.targets().containsKey(rel)) continue;
+                if (clearSkipped.contains(rel)) continue;
+                if (tickCount < clearRetryAfter.getOrDefault(rel, 0)) {
+                    anyCoolingDown = true;
+                    continue;
+                }
+                BlockPos world = anchor.offset(rel);
+                if (!level.isLoaded(world)) {
+                    ensureChunk(world);
+                    anyUnloaded = true;
+                    continue;
+                }
+                BlockState actual = level.getBlockState(world);
+                if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) continue;
+                if (actual.getDestroySpeed(level, world) < 0.0f) {
+                    clearSkipped.add(rel);
+                    continue;
+                }
+                if (collab != null) {
+                    String owner = collab.targetOwner(rel);
+                    if (owner != null && !owner.equals(playerName)) {
+                        anyLeasedByOther = true;
+                        continue;
+                    }
+                }
+                int collabRank = 0;
+                if (collab != null && PrinterSettings.collabMode() == CollabMode.SECTOR) {
+                    String preferred = collab.preferredClearOwner(rel, clearMinX, clearMaxX, clearMinZ, clearMaxZ);
+                    if (preferred != null && !preferred.equals(playerName)) collabRank = 1;
+                }
+                double rawDistSq = eye.distanceToSqr(Vec3.atCenterOf(world));
+                double reachBand = rawDistSq <= reachSq ? 0.0 : 1.0;
+                double score = rawDistSq + (collab != null ? collab.spreadPenalty(this, world) : 0.0);
+                boolean better = best == null
+                        || collabRank < bestCollabRank
+                        || (collabRank == bestCollabRank && reachBand < bestReachBand)
+                        || (collabRank == bestCollabRank && reachBand == bestReachBand && score < bestScore);
+                if (better) {
+                    best = rel;
+                    bestCollabRank = collabRank;
+                    bestReachBand = reachBand;
+                    bestScore = score;
+                }
+            }
+        }
+
+        if (best != null) {
+            if (collab != null && !collab.tryClaimTarget(this, best)) {
+                nextSelectionScanTick = tickCount + 2;
+                return;
+            }
+            activeClearTarget = best;
+            activeClearSinceTick = tickCount;
+            return;
+        }
+
+        if (anyUnloaded || anyLeasedByOther) {
+            nextSelectionScanTick = tickCount + 6;
+            return;
+        }
+        if (anyCoolingDown) {
+            clearRetryAfter.keySet().removeIf(pos -> pos.getY() == clearLayer);
+            nextSelectionScanTick = tickCount + 4;
+            return;
+        }
+
+        // 本层已全部清空：自上而下推进到下一层（协作模式走共享屏障）
+        if (collab != null) {
+            if (collab.tryAdvanceClearLayer(this, clearLayer)) {
+                if (!collab.preClearing()) {
+                    finishPreClear();
+                } else {
+                    clearLayer = Math.max(clearMinY, collab.sharedClearLayer());
+                    clearRetryAfter.clear();
+                }
+            } else {
+                nextSelectionScanTick = tickCount + 6;
+            }
+            return;
+        }
+        if (clearLayer > clearMinY) {
+            clearLayer--;
+            clearRetryAfter.clear();
+        } else {
+            finishPreClear();
+        }
+    }
+
+    private void deferClearTarget(BlockPos rel, ServerPlayer player) {
+        mining.clear(level, player);
+        stopNavigation();
+        if (collab != null) collab.releaseTarget(this, rel);
+        activeClearTarget = null;
+        int fails = clearFailAttempts.merge(rel, 1, Integer::sum);
+        if (fails >= 4) {
+            clearSkipped.add(rel);
+            clearRetryAfter.remove(rel);
+        } else {
+            clearRetryAfter.put(rel, tickCount + 60);
+        }
+    }
+
+    private void finishPreClear() {
+        mining.clear(level, navigatorPlayer);
+        if (collab != null && activeClearTarget != null) {
+            collab.releaseTarget(this, activeClearTarget);
+        }
+        activeClearTarget = null;
+        clearRetryAfter.clear();
+        if (clearOnly) {
+            if (scaffolds.hasPlan()) {
+                requestScaffoldTeardown();
+                return;
+            }
+            preClearing = false;
+            stopNavigation();
+            releaseTickets();
+            leaveCollab();
+            state = State.DONE;
+            terminalReason = "区域挖掘清理完成（共挖掘 " + clearMinedCount + " 格"
+                    + (clearSkipped.isEmpty() ? "" : "，跳过不可达/不可破坏 " + clearSkipped.size() + " 格") + "）";
+            String msg = "Carpet Litematica AI：假人 " + playerName + " " + terminalReason;
+            CarpetLitematicaAiMod.LOGGER.info(msg);
+            server.getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
+            return;
+        }
+        preClearing = false;
+        if (clearMinedCount > 0) {
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 投影空气区预清理完成（共清理 {} 格），开始逐层打印",
+                    playerName, clearMinedCount);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 障碍清理与受困脱困挖掘（绝不破坏已完成投影方块）
+    // ------------------------------------------------------------------
+
+    private void tickEscapeDig(ServerPlayer player) {
+        BlockPos world = escapeDigTarget;
+        if (world == null) return;
+        if (tickCount - escapeDigSinceTick > 400 || !level.isLoaded(world)
+                || !canSafelyDigObstruction(player, world)) {
+            mining.clear(level, player);
+            escapeDigCooldown.put(world, tickCount + 80);
+            escapeDigTarget = null;
+            return;
+        }
+        navigator.stop();
+        MiningHelper.TickResult result = mining.tickMine(level, player, world);
+        if (result.status() == MiningHelper.Status.IN_PROGRESS) {
+            return;
+        }
+        if (result.shouldPause()) {
+            pauseForMiningIssue(player, result.message());
+            return;
+        }
+        if (result.status() == MiningHelper.Status.BROKEN) {
+            markWorldChanged(world);
+            brokenCount++;
+            escapeMinedCount++;
+            actionCount++;
+            negativeReach.clear();
+            cooldown = PrinterSettings.placeDelayTicks();
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 已挖除阻碍/困住路径的方块 @ {}",
+                    playerName, world.toShortString());
+        } else {
+            escapeDigCooldown.put(world, tickCount + 100);
+        }
+        escapeDigTarget = null;
+    }
+
+    /**
+     * 当假人寻路受阻（NO_PATH）或被困在狭窄空间时，在当前交互距离内寻找最靠前的非投影障碍方块直接挖开。
+     */
+    private boolean tryStartEscapeDig(ServerPlayer player, BlockPos goalWorld) {
+        if (!PrinterSettings.autoDigEscape() || !PrinterSettings.allowBreak()) return false;
+        if (!scaffolds.isIdle()) return false;
+        BlockPos feet = player.blockPosition();
+        List<BlockPos> candidates = new ArrayList<>(12);
+
+        // 1. 头顶正上方（feet + 2）有非投影方块挡住起跳时优先清理
+        if (!ServerPathfinder.isHeadClearForJump(level, feet)) {
+            candidates.add(feet.above(2));
+        }
+
+        // 2. 按朝向目标的优先顺序检查假人周围 4 个水平方向的头部格与脚部格（被围困时四面都会检查）
+        Direction[] dirs = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+        List<Direction> orderedDirs = new ArrayList<>(List.of(dirs));
+        if (goalWorld != null) {
+            int dx = goalWorld.getX() - feet.getX();
+            int dz = goalWorld.getZ() - feet.getZ();
+            orderedDirs.sort(Comparator.comparingInt((Direction d) ->
+                    -(d.getStepX() * dx + d.getStepZ() * dz)));
+        }
+        for (Direction dir : orderedDirs) {
+            candidates.add(feet.above().relative(dir));
+            candidates.add(feet.relative(dir));
+        }
+
+        // 3. 沿假人视线到目标方向做短射线采样（交互距离 4.5 格内），定位挡路方块
+        if (goalWorld != null) {
+            Vec3 start = player.getEyePosition();
+            Vec3 end = Vec3.atCenterOf(goalWorld);
+            Vec3 delta = end.subtract(start);
+            double len = delta.length();
+            if (len > 0.2) {
+                Vec3 step = delta.scale(1.0 / len);
+                double maxDist = Math.min(len, ServerPathfinder.INTERACT_REACH);
+                for (double d = 0.6; d <= maxDist; d += 0.5) {
+                    BlockPos hit = BlockPos.containing(start.add(step.scale(d)));
+                    if (!hit.equals(goalWorld) && !candidates.contains(hit)) {
+                        candidates.add(hit);
+                    }
+                }
+            }
+        }
+
+        for (BlockPos cand : candidates) {
+            if (tickCount < escapeDigCooldown.getOrDefault(cand, 0)) continue;
+            if (!canSafelyDigObstruction(player, cand)) continue;
+            escapeDigTarget = cand.immutable();
+            escapeDigSinceTick = tickCount;
+            navigator.stop();
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 触发障碍/脱困挖掘 @ {}（目标 {}）",
+                    playerName, cand.toShortString(), goalWorld == null ? "无" : goalWorld.toShortString());
+            return true;
+        }
+        return false;
+    }
+
+    private boolean canSafelyDigObstruction(ServerPlayer player, BlockPos world) {
+        if (world == null || !level.isLoaded(world)) return false;
+        if (navigator == null || !navigator.withinInteractReach(world)) return false;
+        BlockPos feet = player.blockPosition();
+        // 绝不挖掉自己脚下正踩着的支撑格，防止掉进深坑或虚空
+        if (world.equals(feet.below())) return false;
+        BlockState state = level.getBlockState(world);
+        if (state.isAir() || FluidTargets.isLiquidBlock(state) || state.is(Blocks.SCAFFOLDING)) return false;
+        if (state.getDestroySpeed(level, world) < 0.0f) return false;
+        if (isAdjacentToLava(world)) return false;
+
+        BlockPos rel = schematic.toRelative(anchor, world);
+        if (rel != null) {
+            BlockTarget target = schematic.targets().get(rel);
+            if (target != null && isTargetSatisfied(target, world, state)) {
+                // 严禁破坏已经正确建好的投影方块
+                return false;
+            }
+        } else {
+            // 投影范围外如果有非空容器（箱子/木桶/潜影盒等），不随意破坏玩家仓库
+            BlockEntity be = level.getBlockEntity(world);
+            if (be instanceof net.minecraft.world.Container container && !container.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isAdjacentToLava(BlockPos pos) {
+        for (Direction dir : Direction.values()) {
+            BlockPos side = pos.relative(dir);
+            if (level.isLoaded(side) && level.getBlockState(side).getFluidState().is(FluidTags.LAVA)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
@@ -3079,8 +3634,21 @@ public final class PrinterJob {
             lines.add("脚手架占用：" + collab.scaffoldSummary(this));
         }
         if (state == State.RUNNING || state == State.PAUSED) {
+            if (preClearing) {
+                lines.add((clearOnly ? "模式：区域挖掘清场" : "阶段：投影空气区预清理")
+                        + "，当前清理世界 Y=" + (anchor.getY() + Math.max(clearMinY, Math.min(clearLayer, clearMaxY)))
+                        + "，已清理 " + clearMinedCount + " 格");
+            }
+            if (escapeDigTarget != null) {
+                lines.add("脱困挖掘：正在挖除障碍 @ " + escapeDigTarget.toShortString()
+                        + "（累计脱困挖掘 " + escapeMinedCount + " 格）");
+            } else if (escapeMinedCount > 0) {
+                lines.add("累计障碍/脱困挖掘：" + escapeMinedCount + " 格");
+            }
             String layerText;
-            if (finalizing) {
+            if (preClearing) {
+                layerText = "清场层 Y=" + (anchor.getY() + Math.max(clearMinY, Math.min(clearLayer, clearMaxY)));
+            } else if (finalizing) {
                 layerText = "最终校验";
             } else if (!order.usesLayers()) {
                 layerText = "全局顺序";
@@ -3089,7 +3657,7 @@ public final class PrinterJob {
                         + " 层（世界 Y=" + (anchor.getY() + currentLayer) + "）";
             }
             lines.add("进度：" + progressText() + "，" + layerText);
-            if (!finalizing) {
+            if (!finalizing && !clearOnly) {
                 String speedText = hudSpeed > 0.02
                         ? String.format(java.util.Locale.ROOT, "%.2f 方块/秒", hudSpeed)
                         : "计算中";
