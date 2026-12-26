@@ -3,6 +3,7 @@ package dev.carpetlitematicaai.movement;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SlabBlock;
@@ -296,7 +297,55 @@ public final class ServerPathfinder {
     private static List<Neighbor> neighbors(ServerLevel level, BlockPos pos,
                                             int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
         List<Neighbor> result = new ArrayList<>(12);
-        if (!isStandable(level, pos)) return result;
+        boolean dryStart = isStandable(level, pos);
+        boolean waterStart = !dryStart && isWaterStandable(level, pos);
+        if (!dryStart && !waterStart) return result;
+
+        // 假人已身处下层水池或上层落水格内：允许上浮、横向踏上干岸或涉水脱困，避免在水中彻底失能。
+        if (waterStart) {
+            if (pos.getY() + 1 <= maxY) {
+                BlockPos up = pos.above();
+                if (isStandable(level, up) || isWaterStandable(level, up)) {
+                    result.add(new Neighbor(up, isStandable(level, up) ? 14 : 24));
+                }
+            }
+            if (pos.getY() - 1 >= minY) {
+                BlockPos down = pos.below();
+                if (isStandable(level, down) || isShallowWaterStandable(level, down)) {
+                    result.add(new Neighbor(down, isStandable(level, down) ? 14 : 36));
+                }
+            }
+            for (Direction dir : CARDINALS) {
+                int nx = pos.getX() + dir.getStepX();
+                int nz = pos.getZ() + dir.getStepZ();
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                BlockPos same = new BlockPos(nx, pos.getY(), nz);
+                if (pos.getY() >= minY && pos.getY() <= maxY) {
+                    if (isStandable(level, same)) {
+                        result.add(new Neighbor(same, 12 + hazardPenalty(level, same) + supportPenalty(level, same)));
+                    } else if (isWaterStandable(level, same)) {
+                        int waterCost = 45 + (isWaterSpace(level, same.above()) ? 25 : 0);
+                        result.add(new Neighbor(same, waterCost + hazardPenalty(level, same)));
+                    }
+                }
+                if (pos.getY() + 1 <= maxY && isPassableBody(level, pos.above(2))) {
+                    BlockPos stepUp = new BlockPos(nx, pos.getY() + 1, nz);
+                    if (isStandable(level, stepUp)) {
+                        result.add(new Neighbor(stepUp, 18 + hazardPenalty(level, stepUp) + supportPenalty(level, stepUp)));
+                    } else if (isWaterStandable(level, stepUp)) {
+                        result.add(new Neighbor(stepUp, 55 + hazardPenalty(level, stepUp)));
+                    }
+                }
+                if (pos.getY() - 1 >= minY) {
+                    BlockPos stepDown = new BlockPos(nx, pos.getY() - 1, nz);
+                    if (isStandable(level, stepDown) && isPassableBody(level, new BlockPos(nx, pos.getY() + 1, nz))
+                            && hasPitEscape(level, stepDown)) {
+                        result.add(new Neighbor(stepDown, 16 + hazardPenalty(level, stepDown) + supportPenalty(level, stepDown)));
+                    }
+                }
+            }
+            return result;
+        }
 
         // 脚手架柱内的直达上下移动；不叠加普通脚手架大额代价，也不当作下落。
         if (pos.getY() - 1 >= minY
@@ -321,6 +370,10 @@ public final class ServerPathfinder {
             BlockPos same = new BlockPos(nx, pos.getY(), nz);
             if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
                 result.add(new Neighbor(same, 10 + hazardPenalty(level, same) + supportPenalty(level, same) + edgePenalty(level, same)));
+            } else if (pos.getY() >= minY && pos.getY() <= maxY && isShallowWaterStandable(level, same)) {
+                // 允许高代价穿过浅水渠或上层落水格，优先绕干路但不会因 1 格水流死锁
+                int waterCost = 60 + (isWaterSpace(level, same.above()) ? 25 : 0);
+                result.add(new Neighbor(same, waterCost + hazardPenalty(level, same) + supportPenalty(level, same)));
             } else if (pos.getY() >= minY && pos.getY() <= maxY
                     && isHeadClearForJump(level, pos)) {
                 // 跑酷：仅允许安全跳过 1~2 格宽浅缺口；严禁跨越深坑/虚空，起跳/落点/缺口上方都必须无遮挡。
@@ -605,9 +658,9 @@ public final class ServerPathfinder {
                 && !support.getCollisionShape(level, belowPos).isEmpty();
     }
 
-    /** 校验从当前脚部格起跳或向上垫脚手架时，头顶正上方（feet + 2）是否无碰撞阻挡。 */
+    /** 校验从当前脚部格起跳或向上垫脚手架时，头顶正上方（feet + 2）是否无碰撞阻挡（允许上层非岩浆水）。 */
     public static boolean isHeadClearForJump(ServerLevel level, BlockPos feet) {
-        return isBodySpace(level, feet.above(2));
+        return isPassableBody(level, feet.above(2));
     }
 
     public static boolean isBodySpace(ServerLevel level, BlockPos pos) {
@@ -616,6 +669,51 @@ public final class ServerPathfinder {
         if (!state.getFluidState().isEmpty()) return false;
         if (state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE) || state.is(Blocks.POWDER_SNOW)) return false;
         return state.getCollisionShape(level, pos).isEmpty();
+    }
+
+    /** 仅包含普通水且无实体碰撞的空间（严格排除岩浆与火焰）。 */
+    public static boolean isWaterSpace(ServerLevel level, BlockPos pos) {
+        if (!level.isLoaded(pos)) return false;
+        BlockState state = level.getBlockState(pos);
+        if (!state.getFluidState().is(FluidTags.WATER)) return false;
+        if (state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE) || state.is(Blocks.POWDER_SNOW)) return false;
+        return state.getCollisionShape(level, pos).isEmpty();
+    }
+
+    public static boolean isPassableBody(ServerLevel level, BlockPos pos) {
+        return isBodySpace(level, pos) || isWaterSpace(level, pos);
+    }
+
+    /** 身体或头部处于水中（下层水池或上层落水），且下方有实心支撑或可上浮的水体。 */
+    public static boolean isWaterStandable(ServerLevel level, BlockPos feet) {
+        if (!level.isLoaded(feet) || !level.isLoaded(feet.above()) || !level.isLoaded(feet.below())) return false;
+        boolean feetWater = isWaterSpace(level, feet);
+        boolean headWater = isWaterSpace(level, feet.above());
+        if (!feetWater && !headWater) return false;
+        if (!isPassableBody(level, feet) || !isPassableBody(level, feet.above())) return false;
+        BlockPos belowPos = feet.below();
+        BlockState support = level.getBlockState(belowPos);
+        if (isHazardBlock(support) || support.getFluidState().is(FluidTags.LAVA)) return false;
+        if (support.getFluidState().is(FluidTags.WATER)) return true;
+        return hasSolidSupport(level, belowPos, support);
+    }
+
+    /** 仅允许脚下有实心支撑的浅水格（供干路兜底涉水穿过，避免主动跳入深水池）。 */
+    public static boolean isShallowWaterStandable(ServerLevel level, BlockPos feet) {
+        if (!isWaterStandable(level, feet)) return false;
+        BlockPos belowPos = feet.below();
+        BlockState support = level.getBlockState(belowPos);
+        return hasSolidSupport(level, belowPos, support);
+    }
+
+    private static boolean hasSolidSupport(ServerLevel level, BlockPos belowPos, BlockState support) {
+        if (ScaffoldSupport.isFullSnowSupport(support)) return true;
+        if (support.isFaceSturdy(level, belowPos, Direction.UP)
+                || support.is(Blocks.SCAFFOLDING)) {
+            return true;
+        }
+        return (support.getBlock() instanceof SlabBlock || support.getBlock() instanceof StairBlock)
+                && !support.getCollisionShape(level, belowPos).isEmpty();
     }
 
     public static boolean withinReach(ServerLevel level, BlockPos feet, BlockPos target, double reach) {

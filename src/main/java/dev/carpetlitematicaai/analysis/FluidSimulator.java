@@ -111,9 +111,9 @@ public final class FluidSimulator {
                             blockerPositions, waterPlantPositions, targetScope)) {
                         enqueue(below, 0, true, strength, queue);
                     }
-                    // 实测 1.21.11：源方块即使下方悬空也会向四周流一格，所以源继续做水平展开；
-                    // 普通流动水在悬空处只向下落，避免模拟出原版不存在的“空中水毯”。
-                    if (!cell.source) continue;
+                    // 原版规则：下方悬空（或为流动水）时流体垂直下落，仅当源周围已有 ≥3 个同类源时才同步向四周展开，
+                    // 避免水柱/瀑布顶部被误判为向四周“空中溢出”而卡死本层。
+                    if (!cell.source || sourceNeighborCount(level, cell.pos, fluid) < 3) continue;
                 }
             } else if (!cell.source) {
                 continue;
@@ -133,6 +133,17 @@ public final class FluidSimulator {
 
         return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0],
                 Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions), false);
+    }
+
+    private static int sourceNeighborCount(ServerLevel level, BlockPos pos, Fluid fluid) {
+        int count = 0;
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos side = pos.relative(dir);
+            if (!level.isLoaded(side)) continue;
+            FluidState fs = level.getBlockState(side).getFluidState();
+            if (fs.isSource() && sameFluid(fluid, fs)) count++;
+        }
+        return count;
     }
 
     /**
@@ -161,8 +172,8 @@ public final class FluidSimulator {
     }
 
     /**
-     * 某格当前是否能被这种流体占据（用于“往下流”判断）。已存在的同类流体不算“空洞”，
-     * 所以上面的水会继续水平铺开而不会再往下灌。
+     * 某格当前是否能被这种流体占据（用于“往下流”判断）。只有已存在的同类源格才承托上方水流；
+     * 下方是流动水/下落水时水流仍会继续垂直向下汇入，而不会在空中水平扩散。
      */
     private static boolean sameFluid(Fluid fluid, FluidState state) {
         return state.getType().isSame(fluid);
@@ -171,8 +182,9 @@ public final class FluidSimulator {
     private static boolean isOpen(ServerLevel level, BlockPos pos, Fluid fluid) {
         if (!level.isLoaded(pos)) return true;
         BlockState state = level.getBlockState(pos);
-        if (sameFluid(fluid, state.getFluidState())) return false;
-        if (state.isAir() || state.canBeReplaced(fluid)) return true;
+        FluidState fs = state.getFluidState();
+        if (sameFluid(fluid, fs) && fs.isSource()) return false;
+        if (state.isAir() || state.canBeReplaced(fluid) || sameFluid(fluid, fs)) return true;
         return isFragile(state, fluid);
     }
 
@@ -194,7 +206,8 @@ public final class FluidSimulator {
         boolean currentFragile = isFragile(current, fluid);
         if (!currentPassable && !currentFragile) return false;
 
-        BlockTarget planned = plannedAt(schematic, anchor, pos);
+        BlockPos rel = schematic.toRelative(anchor, pos);
+        BlockTarget planned = rel == null ? null : schematic.targets().get(rel);
         if (planned != null && !targetScope.test(planned.relativePos())) {
             planned = null;
         }
@@ -203,8 +216,8 @@ public final class FluidSimulator {
             if (currentFragile) {
                 fragiles[0]++;
                 hazards.putIfAbsent(pos, "会冲毁计划外的易碎/红石方块 " + ItemResolver.blockId(current.getBlock()));
-            } else {
-                hazards.putIfAbsent(pos, "流体会溢出到非水域格 " + pos.toShortString());
+            } else if (rel == null) {
+                hazards.putIfAbsent(pos, "流体会溢出到投影范围外 " + pos.toShortString());
             }
             return true;
         }

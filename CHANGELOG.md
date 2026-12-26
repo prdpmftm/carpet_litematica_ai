@@ -8,6 +8,10 @@
   - `FluidSimulator` 补全原版碰撞面流体遮挡判定（`LeavesBlock`、`Block.isFaceFull`、`Shapes.mergedFaceOccludes`），修复含水树叶、半砖、楼梯、活板门、铜格栅等含水方块被误判为“水流从封闭面溢出”而无法水化的问题。
   - 解耦含水方块干放阶段与流体权限：即使尚未开启 `fakeplayerPrinterAllowFluid`，假人也会先干放方块本体，仅在第二阶段水化时校验流体权限。
   - 实体/含水方块放置在已有水域或岩浆格时支持直接覆盖，避免反复破坏无限水导致死循环。
+- **修复被上一层/下一层水卡住（流体校验与水中脱困）**：
+  - `FluidSimulator` 遵循原版垂直落水规则：下方悬空或为流动水时垂直下落，不再在瀑布/水柱顶部误判四周“空中溢出”；投影范围内无红石/易碎物且无待建围堵的空气格不再死锁（仍严格拦截红石/易碎物冲毁、未就位围堵与投影范围外溢出）。
+  - `PrinterJob` 逐层流体检查不再被下层遗留或跨层依赖的未就绪水体永久卡死在当前层，支持放行推进并在后续层/最终阶段自动回填；同时尊重 `HARD` / `DEFERRED_REACH` 状态避免死循环覆盖。
+  - `ServerPathfinder` 与 `ServerNavigator` 新增水中脱困与兜底涉水能力：假人落入下层水池或被上层落水淋到时不再因 `!onGround()` / 非干燥格而瘫痪，会主动上浮、爬出水面或高代价穿过浅水渠，且头顶 2 格上方有水时不再阻挡起跳。
 - **修复多假人协作误报“逐层校验连续失败”刷屏并卡死**：
   - 修复 `selectAndStart()` 处于扫描节流窗口（`tickCount < nextSelectionScanTick`）或队友仍在当前层施工/持有目标租约时，`handleNoCandidate()` 误触发 `verifyLayer` 并把队友正在建造的方块全部标为 `blockingIssues` 刷屏广播的问题。
   - 自动清理已被队友修好或落后于当前层的过期 `blockingIssues`，并对阻塞聊天广播增加每假人 100 tick 节流。
