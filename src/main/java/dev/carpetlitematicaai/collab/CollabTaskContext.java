@@ -287,35 +287,74 @@ public final class CollabTaskContext {
 
     private Map<BlockPos, String> buildAssignmentsForLayer(int layer, List<PrinterJob> active) {
         List<BlockPos> targets = new ArrayList<>();
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
         for (BlockTarget target : schematic.targetsInLayer(layer)) {
-            if (scopedTargets.contains(target.relativePos())) targets.add(target.relativePos());
+            BlockPos rel = target.relativePos();
+            if (!scopedTargets.contains(rel)) continue;
+            targets.add(rel);
+            if (rel.getX() < minX) minX = rel.getX();
+            if (rel.getX() > maxX) maxX = rel.getX();
+            if (rel.getZ() < minZ) minZ = rel.getZ();
+            if (rel.getZ() > maxZ) maxZ = rel.getZ();
         }
-        targets.sort(Comparator.comparingInt((BlockPos p) -> p.getZ())
-                .thenComparingInt(p -> p.getX())
-                .thenComparingInt(p -> p.getY()));
-        int clusterSize = PrinterSettings.collabClusterSize();
-        Map<String, Integer> load = new LinkedHashMap<>();
-        for (PrinterJob member : active) load.put(member.playerName(), 0);
         Map<BlockPos, String> result = new HashMap<>();
-        int index = 0;
-        while (index < targets.size()) {
-            int end = Math.min(targets.size(), index + clusterSize);
-            String chosen = null;
-            int bestLoad = Integer.MAX_VALUE;
-            for (PrinterJob member : active) {
-                int current = load.get(member.playerName());
-                if (chosen == null || current < bestLoad) {
-                    chosen = member.playerName();
-                    bestLoad = current;
+        int total = targets.size();
+        int memberCount = active.size();
+        if (total == 0 || memberCount == 0) return result;
+
+        int spanX = maxX - minX + 1;
+        int spanZ = maxZ - minZ + 1;
+        boolean primaryX = spanX >= spanZ;
+
+        // 先按较长水平轴排序，保证每个成员分到一块完整的连续区域（不再按小簇轮询打散成折返条带）
+        Comparator<BlockPos> primarySort = primaryX
+                ? Comparator.comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ)
+                : Comparator.comparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getX);
+        Comparator<BlockPos> secondarySort = primaryX
+                ? Comparator.comparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getX)
+                : Comparator.comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ);
+        targets.sort(primarySort);
+
+        if (memberCount >= 4 && spanX >= 8 && spanZ >= 8) {
+            // 宽大建筑 + 多假人：做 2D 连续矩形网格分区（按目标数量均衡切分），每人守一块紧凑领地
+            int bands = Math.max(2, (int) Math.floor(Math.sqrt(memberCount)));
+            int memberIdx = 0;
+            int targetStart = 0;
+            for (int b = 0; b < bands && memberIdx < memberCount; b++) {
+                int remainingBands = bands - b;
+                int remainingMembers = memberCount - memberIdx;
+                int bandMembers = (remainingMembers + remainingBands - 1) / remainingBands;
+                int bandTargets = (b == bands - 1)
+                        ? (total - targetStart)
+                        : (int) Math.round((double) (total - targetStart) * bandMembers / remainingMembers);
+                int targetEnd = Math.min(total, targetStart + Math.max(0, bandTargets));
+                if (targetEnd > targetStart) {
+                    List<BlockPos> bandSlice = new ArrayList<>(targets.subList(targetStart, targetEnd));
+                    bandSlice.sort(secondarySort);
+                    assignContiguousSlices(bandSlice, active, memberIdx, bandMembers, result);
                 }
+                targetStart = targetEnd;
+                memberIdx += bandMembers;
             }
-            for (int i = index; i < end; i++) {
-                result.put(targets.get(i), chosen);
-            }
-            load.put(chosen, bestLoad + (end - index));
-            index = end;
+        } else {
+            assignContiguousSlices(targets, active, 0, memberCount, result);
         }
         return result;
+    }
+
+    private static void assignContiguousSlices(List<BlockPos> orderedTargets, List<PrinterJob> active,
+                                               int memberOffset, int memberCount, Map<BlockPos, String> out) {
+        int total = orderedTargets.size();
+        if (total == 0 || memberCount <= 0) return;
+        for (int i = 0; i < memberCount; i++) {
+            int start = (int) ((long) i * total / memberCount);
+            int end = (int) ((long) (i + 1) * total / memberCount);
+            String owner = active.get(memberOffset + i).playerName();
+            for (int idx = start; idx < end; idx++) {
+                out.put(orderedTargets.get(idx), owner);
+            }
+        }
     }
 
     /** 目标周围其他活跃假人的密度惩罚，用于避免扎堆争抢同一角落。 */

@@ -280,11 +280,11 @@ public final class ServerPathfinder {
             // 同层
             BlockPos same = new BlockPos(nx, pos.getY(), nz);
             if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, same)) {
-                result.add(new Neighbor(same, 10 + hazardPenalty(level, same) + supportPenalty(level, same)));
+                result.add(new Neighbor(same, 10 + hazardPenalty(level, same) + supportPenalty(level, same) + edgePenalty(level, same)));
             } else if (pos.getY() >= minY && pos.getY() <= maxY
                     && isHeadClearForJump(level, pos)) {
-                // 跑酷：安全跳过 1~3 格宽缺口；起跳/落点/缺口上方都必须无遮挡。
-                for (int gap = 1; gap <= 3; gap++) {
+                // 跑酷：仅允许安全跳过 1~2 格宽浅缺口；严禁跨越深坑/虚空，起跳/落点/缺口上方都必须无遮挡。
+                for (int gap = 1; gap <= 2; gap++) {
                     int landingX = pos.getX() + dir.getStepX() * (gap + 1);
                     int landingZ = pos.getZ() + dir.getStepZ() * (gap + 1);
                     if (landingX < minX || landingX > maxX || landingZ < minZ || landingZ > maxZ) continue;
@@ -303,14 +303,15 @@ public final class ServerPathfinder {
                             clear = false;
                             break;
                         }
-                        if (isHazardBlock(level.getBlockState(gapFeet.below()))) {
+                        if (isHazardBlock(level.getBlockState(gapFeet.below()))
+                                || isDeepDrop(level, gapFeet, 4)) {
                             clear = false;
                             break;
                         }
                     }
                     if (clear) {
                         result.add(new Neighbor(landing,
-                                18 + gap * 8 + hazardPenalty(level, landing) + supportPenalty(level, landing)));
+                                24 + gap * 10 + hazardPenalty(level, landing) + supportPenalty(level, landing) + edgePenalty(level, landing)));
                     }
                 }
             }
@@ -318,7 +319,7 @@ public final class ServerPathfinder {
             if (pos.getY() + 1 <= maxY && isHeadClearForJump(level, pos)) {
                 BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
                 if (isStandable(level, up)) {
-                    result.add(new Neighbor(up, 16 + hazardPenalty(level, up) + supportPenalty(level, up)));
+                    result.add(new Neighbor(up, 16 + hazardPenalty(level, up) + supportPenalty(level, up) + edgePenalty(level, up)));
                 }
             }
             // 最多下落三格：水平迈出时头部仍在 pos.getY() + 1，落点上方直到 pos.getY() + 1 均需净空
@@ -340,13 +341,13 @@ public final class ServerPathfinder {
                         break;
                     }
                     result.add(new Neighbor(down,
-                            10 + drop * 6 + hazardPenalty(level, down) + supportPenalty(level, down)));
+                            10 + drop * 6 + hazardPenalty(level, down) + supportPenalty(level, down) + edgePenalty(level, down)));
                 }
                 break;
             }
         }
 
-        // 对角同层移动，要求两个直角邻格都可站立，避免从栅栏角/墙缝里挤过去
+        // 对角同层移动，严格要求两个直角邻格都可站立（防止跨虚空切角掉落或从墙缝挤过去）
         Direction[] diagonals = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
         for (int i = 0; i < 2; i++) {
             for (int j = 2; j < 4; j++) {
@@ -358,10 +359,9 @@ public final class ServerPathfinder {
                 BlockPos sideA = pos.relative(a);
                 BlockPos sideB = pos.relative(b);
                 BlockPos diag = new BlockPos(nx, pos.getY(), nz);
-                if (!isBodySpace(level, sideA) || !isBodySpace(level, sideA.above())
-                        || !isBodySpace(level, sideB) || !isBodySpace(level, sideB.above())) continue;
+                if (!isStandable(level, sideA) || !isStandable(level, sideB)) continue;
                 if (pos.getY() >= minY && pos.getY() <= maxY && isStandable(level, diag)) {
-                    result.add(new Neighbor(diag, 14 + hazardPenalty(level, diag) + supportPenalty(level, diag)));
+                    result.add(new Neighbor(diag, 14 + hazardPenalty(level, diag) + supportPenalty(level, diag) + edgePenalty(level, diag)));
                 }
             }
         }
@@ -452,6 +452,39 @@ public final class ServerPathfinder {
             return SCAFFOLD_SUPPORT_COST;
         }
         return 0;
+    }
+
+    /** 检查某格下方 maxSafeDrop 格内是否完全没有可站立落脚点（深坑或虚空）。 */
+    public static boolean isDeepDrop(ServerLevel level, BlockPos pos, int maxSafeDrop) {
+        int minY = level.getMinY();
+        for (int drop = 0; drop <= maxSafeDrop; drop++) {
+            int y = pos.getY() - drop;
+            if (y < minY) return true;
+            BlockPos check = new BlockPos(pos.getX(), y, pos.getZ());
+            if (!level.isLoaded(check)) return true;
+            if (isStandable(level, check)) return false;
+            BlockState state = level.getBlockState(check);
+            if (!state.getCollisionShape(level, check).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 当前脚部格的任意水平邻格是否临近深坑/虚空边缘。 */
+    public static boolean isNearDeepDrop(ServerLevel level, BlockPos feet) {
+        for (Direction dir : CARDINALS) {
+            BlockPos side = feet.relative(dir);
+            if (!isStandable(level, side) && isDeepDrop(level, side, 3)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 紧邻深坑/虚空边缘的格子增加轻微寻路代价，优先走平台内侧。 */
+    private static int edgePenalty(ServerLevel level, BlockPos feet) {
+        return isNearDeepDrop(level, feet) ? 8 : 0;
     }
 
     /** 两个路径节点之间是 1~3 格宽的跑酷缺口时返回缺口宽度，否则返回 0。 */

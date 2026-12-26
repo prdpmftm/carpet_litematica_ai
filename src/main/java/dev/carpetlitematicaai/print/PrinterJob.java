@@ -992,22 +992,26 @@ public final class PrinterJob {
                     || (target.state() != null && FluidTargets.isWaterDependentPlant(target.state()));
             int waterRank = waterOperation ? 1 : 0;
             int priority = observer ? 3 : ((target.fluidSource() || waterOperation || curveWaiting) ? 2 : 1);
-            double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
+            double rawDistanceSq = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
+            double distance = rawDistanceSq;
             if (collab != null) distance += collab.spreadPenalty(this, world);
             int collabRank = 0;
             if (collab != null && PrinterSettings.collabMode() == CollabMode.SECTOR) {
                 String preferred = collab.preferredOwner(rel);
                 if (preferred != null && !preferred.equals(playerName)) collabRank = 1;
             }
-            double centerDistanceSq = 0.0;
-            if (order.usesLayers() && schematic.sizeX() > 6 && schematic.sizeZ() > 6) {
+            // 单人建造大面积楼层时只附加极轻微的由内向外偏向，绝不压过就近原则，彻底避免跨图折返跑；
+            // 优先清空当前 4.5 格臂展内目标（reachBand = 0.0），再就近推进。
+            if (collab == null && order.usesLayers() && schematic.sizeX() > 6 && schematic.sizeZ() > 6) {
                 double cx = (schematic.sizeX() - 1) / 2.0;
                 double cz = (schematic.sizeZ() - 1) / 2.0;
                 double cdx = target.x() - cx;
                 double cdz = target.z() - cz;
-                centerDistanceSq = cdx * cdx + cdz * cdz;
+                distance += (cdx * cdx + cdz * cdz) * 0.04;
             }
-            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq, waterRank, collabRank));
+            double reachBand = rawDistanceSq <= ServerPathfinder.INTERACT_REACH * ServerPathfinder.INTERACT_REACH
+                    ? 0.0 : 1.0;
+            candidates.add(new Candidate(rel, priority, overhead, distance, reachBand, waterRank, collabRank));
         }
 
         if (candidates.isEmpty()) {
@@ -1044,26 +1048,27 @@ public final class PrinterJob {
 
         Comparator<Candidate> orderComparator;
         if (order == BuildOrder.CLUSTER_BFS) {
-            orderComparator = Comparator.comparingInt((Candidate c) -> scheduler.clusterRank(c.rel()))
+            orderComparator = Comparator.comparingInt(Candidate::collabRank)
+                    .thenComparingInt((Candidate c) -> scheduler.clusterRank(c.rel()))
                     .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
-                    .thenComparingInt(Candidate::collabRank)
                     .thenComparingInt(c -> scheduler.bfsRank(c.rel()))
                     .thenComparingDouble(Candidate::distanceSq);
         } else if (order == BuildOrder.LAYER_ASC) {
-            // 大面积楼层优先处理中心目标，再由内向外推进，最后从边缘退出。
-            orderComparator = Comparator.comparingInt(Candidate::priority)
+            // 先严守自己的协作分区，再按方块优先级、臂展内优先、就近清扫推进，消除折返跑
+            orderComparator = Comparator.comparingInt(Candidate::collabRank)
+                    .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
-                    .thenComparingInt(Candidate::collabRank)
                     .thenComparingDouble(Candidate::centerDistanceSq)
                     .thenComparingDouble(Candidate::distanceSq);
         } else {
-            orderComparator = Comparator.comparingInt(Candidate::priority)
+            orderComparator = Comparator.comparingInt(Candidate::collabRank)
+                    .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
-                    .thenComparingInt(Candidate::collabRank)
+                    .thenComparingDouble(Candidate::centerDistanceSq)
                     .thenComparingDouble(Candidate::distanceSq);
         }
         candidates.sort(orderComparator);

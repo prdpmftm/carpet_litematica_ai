@@ -47,6 +47,8 @@ public final class ServerNavigator {
     private boolean lastRecomputeBudgetLimited;
     private String lastFailureReason = "";
     private boolean parkourAirborne;
+    private boolean stepJumpAirborne;
+    private BlockPos stepJumpTarget;
     private boolean scaffoldDescentActive;
     private boolean scaffoldAligned;
     private boolean scaffoldExitRequired;
@@ -185,6 +187,15 @@ public final class ServerNavigator {
                 actionPack.setSprinting(true);
                 return Status.WAITING;
             }
+            if (stepJumpAirborne && stepJumpTarget != null) {
+                // 上一格起跳期间保持朝目标格轻推，避免在半空停住落回原位导致原地反复起跳
+                actionPack.lookAt(new Vec3(stepJumpTarget.getX() + 0.5, stepJumpTarget.getY() + 1.0, stepJumpTarget.getZ() + 0.5));
+                actionPack.setForward(0.55f);
+                actionPack.setStrafing(0.0f);
+                actionPack.setSprinting(false);
+                actionPack.setSneaking(false);
+                return Status.WAITING;
+            }
             // 只清掉水平输入，让假人落到地面再继续；不打断正在进行的跳跃
             if (player.getDeltaMovement().y <= 0.0
                     && !ServerPathfinder.isStandable(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()))) {
@@ -194,6 +205,8 @@ public final class ServerNavigator {
             return Status.WAITING;
         }
         parkourAirborne = false;
+        stepJumpAirborne = false;
+        stepJumpTarget = null;
 
         if (isArrived(level, goal, mode)) {
             lastFailureReason = "";
@@ -257,7 +270,7 @@ public final class ServerNavigator {
             return tickScaffoldDescent(level, goal, mode);
         }
 
-        boolean needsJump = next.getY() > feetY;
+        boolean needsJump = next.getY() > feetY && player.getY() < next.getY() - 0.05;
         BlockPos previous = index > 0 && index - 1 < path.size() ? path.get(index - 1) : null;
         int parkourGap = previous == null ? 0 : ServerPathfinder.parkourGap(previous, next);
         boolean needsParkourJump = parkourGap > 0 && next.getY() == feetY;
@@ -280,10 +293,17 @@ public final class ServerNavigator {
         double distanceSq = horizontalSq + (player.getY() - next.getY()) * (player.getY() - next.getY());
         Vec3 velocity = player.getDeltaMovement();
         double speedSq = velocity.x * velocity.x + velocity.z * velocity.z;
-        if (player.onGround() && needsJump && horizontalSq < 2.2 * 2.2) {
+        // 仅在真正贴近台阶（<= 1.35 格）时才起跳，避免隔着 2 格在平台上反复原地跳
+        if (player.onGround() && needsJump && horizontalSq <= 1.35 * 1.35) {
+            actionPack.setSneaking(false);
             player.jumpFromGround();
-        } else if (player.onGround() && speedSq < 0.0009 && stuckTicks > 8 && needsJump) {
+            stepJumpAirborne = true;
+            stepJumpTarget = next;
+        } else if (player.onGround() && speedSq < 0.0009 && stuckTicks > 10 && needsJump && horizontalSq <= 1.65 * 1.65) {
+            actionPack.setSneaking(false);
             player.jumpFromGround();
+            stepJumpAirborne = true;
+            stepJumpTarget = next;
         }
 
         if (distanceSq + 0.02 < bestDistance) {
@@ -320,15 +340,22 @@ public final class ServerNavigator {
         boolean nonFullSupport = !level.getBlockState(feet.below())
                 .isCollisionShapeFullBlock(level, feet.below())
                 || !level.getBlockState(next.below()).isCollisionShapeFullBlock(level, next.below());
-        boolean slow = needsJump || narrowNow || corner || nonFullSupport;
+        boolean nearDeepDrop = ServerPathfinder.isNearDeepDrop(level, feet)
+                || ServerPathfinder.isNearDeepDrop(level, next);
+        boolean onScaffold = ServerPathfinder.isScaffoldingStand(level, feet);
+        // 临近虚空/深坑边缘且同层行走（非脚手架、非起跳）时开启原版潜行防坠落，物理杜绝滑落虚空
+        boolean edgeSneak = nearDeepDrop && !onScaffold && !needsJump && !needsParkourJump
+                && next.getY() == feetY;
+        boolean slow = needsJump || narrowNow || corner || nonFullSupport || nearDeepDrop;
         actionPack.lookAt(new Vec3(next.getX() + 0.5, next.getY() + 1.0, next.getZ() + 0.5));
-        actionPack.setForward(slow ? 0.75f : 1.0f);
+        actionPack.setForward(edgeSneak ? 0.65f : (slow ? 0.72f : 1.0f));
         actionPack.setStrafing(0.0f);
-        actionPack.setSprinting(!slow);
-        actionPack.setSneaking(false);
+        actionPack.setSprinting(!slow && !edgeSneak);
+        actionPack.setSneaking(edgeSneak);
         if (needsParkourJump && player.onGround()) {
-            double threshold = parkourGap + 0.8;
+            double threshold = parkourGap + 0.65;
             if (horizontalSq <= threshold * threshold) {
+                actionPack.setSneaking(false);
                 player.jumpFromGround();
                 parkourAirborne = true;
             }
@@ -509,7 +536,11 @@ public final class ServerNavigator {
         if (scaffoldAscentTicks > SCAFFOLD_DESCENT_TIMEOUT) {
             return failScaffoldAscent("脚手架上升超时");
         }
-        if (player.getY() >= scaffoldAscentTargetY - 0.08) {
+        // 已被挤出脚手架柱或脚下已非脚手架时立即终止上升，避免在地面原地乱跳
+        if (horizontalSq > 1.2 * 1.2 || !ServerPathfinder.isScaffoldingStand(level, feet)) {
+            return failScaffoldAscent("脚手架上升偏离柱体");
+        }
+        if (player.getY() >= scaffoldAscentTargetY - 0.02) {
             int exitIndex = scaffoldAscentExitIndex;
             stopScaffoldAscent();
             if (exitIndex < path.size()) {
@@ -519,7 +550,7 @@ public final class ServerNavigator {
                 index = exitIndex;
                 BlockPos exit = path.get(exitIndex);
                 actionPack.lookAt(new Vec3(exit.getX() + 0.5, exit.getY() + 1.0, exit.getZ() + 0.5));
-                actionPack.setForward(1.0f);
+                actionPack.setForward(0.75f);
                 actionPack.setStrafing(0.0f);
                 actionPack.setSprinting(false);
                 actionPack.setSneaking(false);
@@ -569,8 +600,14 @@ public final class ServerNavigator {
         }
         scaffoldExitTicks++;
         BlockPos exit = path.get(index);
+        double exDx = player.getX() - (exit.getX() + 0.5);
+        double exDz = player.getZ() - (exit.getZ() + 0.5);
+        double exitHorizontalSq = exDx * exDx + exDz * exDz;
         boolean jumping = false;
-        if (exit.getY() > feet.getY() && player.onGround()
+        if (exit.getY() > feet.getY() && player.getY() < exit.getY() - 0.05
+                && player.onGround()
+                && exitHorizontalSq <= 1.35 * 1.35
+                && !ServerPathfinder.isScaffoldingColumnNode(level, feet)
                 && ServerPathfinder.isHeadClearForJump(level, feet)) {
             player.jumpFromGround();
             jumping = true;
@@ -580,8 +617,8 @@ public final class ServerNavigator {
         actionPack.setSprinting(false);
         actionPack.setStrafing(0.0f);
         actionPack.lookAt(new Vec3(exit.getX() + 0.5, exit.getY() + 1.0, exit.getZ() + 0.5));
-        actionPack.setForward(jumping ? 0.6f : 1.0f);
-        if (scaffoldExitTicks > 200) {
+        actionPack.setForward(jumping ? 0.6f : 0.8f);
+        if (scaffoldExitTicks > 120) {
             scaffoldExitRequired = false;
             scaffoldExitFromAscent = false;
             stopContinuousJump();
@@ -758,6 +795,8 @@ public final class ServerNavigator {
         failedPathCooldown = 0;
         repathCooldown = 0;
         parkourAirborne = false;
+        stepJumpAirborne = false;
+        stepJumpTarget = null;
         stopScaffoldDescent();
         stopScaffoldAscent();
         stopMovementOnly();
@@ -765,6 +804,8 @@ public final class ServerNavigator {
 
     private void stopMovementOnly() {
         parkourAirborne = false;
+        stepJumpAirborne = false;
+        stepJumpTarget = null;
         actionPack.stopMovement();
         actionPack.setSprinting(false);
         actionPack.setSneaking(false);
