@@ -309,11 +309,11 @@ public final class CollabTaskContext {
 
         // 先按较长水平轴排序，保证每个成员分到一块完整的连续区域（不再按小簇轮询打散成折返条带）
         Comparator<BlockPos> primarySort = primaryX
-                ? Comparator.comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ)
-                : Comparator.comparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getX);
+                ? Comparator.comparingInt((BlockPos p) -> p.getX()).thenComparingInt(p -> p.getZ())
+                : Comparator.comparingInt((BlockPos p) -> p.getZ()).thenComparingInt(p -> p.getX());
         Comparator<BlockPos> secondarySort = primaryX
-                ? Comparator.comparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getX)
-                : Comparator.comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ);
+                ? Comparator.comparingInt((BlockPos p) -> p.getZ()).thenComparingInt(p -> p.getX())
+                : Comparator.comparingInt((BlockPos p) -> p.getX()).thenComparingInt(p -> p.getZ());
         targets.sort(primarySort);
 
         if (memberCount >= 4 && spanX >= 8 && spanZ >= 8) {
