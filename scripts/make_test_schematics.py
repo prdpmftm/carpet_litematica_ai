@@ -2,7 +2,7 @@
 """生成用于游戏内测试的 .litematic：打印机行为、安全路径与寻路回归场景。"""
 import gzip, os, struct
 
-TAG_INT, TAG_LONG, TAG_STRING, TAG_LIST, TAG_COMPOUND, TAG_LONG_ARRAY = 3, 4, 8, 9, 10, 12
+TAG_BYTE, TAG_INT, TAG_LONG, TAG_STRING, TAG_LIST, TAG_COMPOUND, TAG_LONG_ARRAY = 1, 3, 4, 8, 9, 10, 12
 
 class Nbt:
     def __init__(self):
@@ -17,7 +17,9 @@ class Nbt:
         self.b += struct.pack(">H", len(raw)) + raw
 
     def payload(self, tag, value):
-        if tag == TAG_INT:
+        if tag == TAG_BYTE:
+            self.b += struct.pack(">b", value)
+        elif tag == TAG_INT:
             self.i32(value)
         elif tag == TAG_LONG:
             self.b += struct.pack(">q", value)
@@ -49,6 +51,7 @@ class Nbt:
         return bytes(self.b)
 
 def int_tag(v): return (TAG_INT, v)
+def byte_tag(v): return (TAG_BYTE, v)
 def long_tag(v): return (TAG_LONG, v)
 def str_tag(v): return (TAG_STRING, v)
 def comp(v): return (TAG_COMPOUND, v)
@@ -78,7 +81,7 @@ def long_array_tag_for_indices(indices, bits):
         # 转换为有符号 64 位
     return [w - (1 << 64) if w >= (1 << 63) else w for w in words]
 
-def write_schematic(path, name, size, palette, indices):
+def write_schematic(path, name, size, palette, indices, tile_entities=None):
     sx, sy, sz = size
     bits = max(2, (len(palette) - 1).bit_length())
     if bits == 0: bits = 2
@@ -87,7 +90,7 @@ def write_schematic(path, name, size, palette, indices):
         "Size": comp(vec(sx, sy, sz)),
         "BlockStatePalette": lst(TAG_COMPOUND, palette),
         "BlockStates": long_array(long_array_tag_for_indices(indices, bits)),
-        "TileEntities": lst(TAG_COMPOUND, []),
+        "TileEntities": lst(TAG_COMPOUND, tile_entities or []),
         "Entities": lst(TAG_COMPOUND, []),
         "PendingBlockTicks": lst(TAG_COMPOUND, []),
         "PendingFluidTicks": lst(TAG_COMPOUND, []),
@@ -223,6 +226,80 @@ def main():
     mapping7 = {(0, 7, 0): "stone"}
     indices7 = indices_from_map(size7, mapping7, {"air": 0, "stone": 1})
     write_schematic(os.path.join(outdir, "test_tower.litematic"), "test_tower", size7, palette7, indices7)
+
+    # 8) 成对/预处理：床、门、双格花、伸出活塞 + 活塞头 + moving_piston。
+    size8 = (10, 2, 1)
+    palette8 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:red_bed", part="foot", facing="east", occupied="false"),
+        palette_entry("minecraft:red_bed", part="head", facing="east", occupied="false"),
+        palette_entry("minecraft:oak_door", half="lower", facing="east", hinge="left", open="false", powered="false"),
+        palette_entry("minecraft:oak_door", half="upper", facing="east", hinge="left", open="false", powered="false"),
+        palette_entry("minecraft:sunflower", half="lower"),
+        palette_entry("minecraft:sunflower", half="upper"),
+        palette_entry("minecraft:piston", facing="east", extended="true"),
+        palette_entry("minecraft:piston_head", facing="east", short="false", type="normal"),
+        palette_entry("minecraft:moving_piston", facing="east", type="normal"),
+    ]
+    mapping8 = {
+        (0, 0, 0): "bed_foot", (1, 0, 0): "bed_head",
+        (3, 0, 0): "door_lower", (3, 1, 0): "door_upper",
+        (5, 0, 0): "flower_lower", (5, 1, 0): "flower_upper",
+        (7, 0, 0): "piston", (8, 0, 0): "piston_head", (9, 0, 0): "moving_piston",
+    }
+    indices8 = indices_from_map(size8, mapping8, {
+        "air": 0, "bed_foot": 1, "bed_head": 2, "door_lower": 3, "door_upper": 4,
+        "flower_lower": 5, "flower_upper": 6, "piston": 7, "piston_head": 8, "moving_piston": 9,
+    })
+    write_schematic(os.path.join(outdir, "test_pairs.litematic"), "test_pairs", size8, palette8, indices8)
+
+    # 9) 方块实体 NBT：箱子内容与告示牌文本。坐标使用投影局部坐标，与文件格式一致。
+    size9 = (3, 1, 1)
+    palette9 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:chest", facing="north", type="single", waterlogged="false"),
+        palette_entry("minecraft:oak_sign", rotation="0", waterlogged="false"),
+    ]
+    mapping9 = {(0, 0, 0): "chest", (2, 0, 0): "sign"}
+    indices9 = indices_from_map(size9, mapping9, {"air": 0, "chest": 1, "sign": 2})
+    chest_items = [{
+        "count": int_tag(3),
+        "Slot": byte_tag(0),
+        "id": str_tag("minecraft:stone"),
+    }]
+    sign_front = {
+        "messages": lst(TAG_STRING, ['{"text":"Carpet"}', '{"text":"Litematica AI"}', "", ""]),
+        "color": str_tag("black"),
+        "has_glowing_text": byte_tag(0),
+    }
+    sign_back = {
+        "messages": lst(TAG_STRING, ["", "", "", ""]),
+        "color": str_tag("black"),
+        "has_glowing_text": byte_tag(0),
+    }
+    tile_entities9 = [
+        {
+            "id": str_tag("minecraft:chest"), "x": int_tag(0), "y": int_tag(0), "z": int_tag(0),
+            "Items": lst(TAG_COMPOUND, chest_items), "components": comp({}),
+        },
+        {
+            "id": str_tag("minecraft:sign"), "x": int_tag(2), "y": int_tag(0), "z": int_tag(0),
+            "is_waxed": byte_tag(0), "front_text": comp(sign_front), "back_text": comp(sign_back),
+            "components": comp({}),
+        },
+    ]
+    write_schematic(os.path.join(outdir, "test_nbt.litematic"), "test_nbt", size9, palette9, indices9,
+                    tile_entities=tile_entities9)
+
+    # 10) 补货回归：三个石头目标，配合容器/潜影盒搜索使用。
+    size10 = (3, 1, 1)
+    palette10 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping10 = {(0, 0, 0): "stone", (1, 0, 0): "stone", (2, 0, 0): "stone"}
+    indices10 = indices_from_map(size10, mapping10, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_restock.litematic"), "test_restock", size10, palette10, indices10)
 
 if __name__ == "__main__":
     main()

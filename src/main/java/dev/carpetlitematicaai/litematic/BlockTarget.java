@@ -1,6 +1,7 @@
 package dev.carpetlitematicaai.litematic;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -21,7 +22,9 @@ public record BlockTarget(
         Item extraItem,
         boolean fluidSource,
         boolean fluidFlow,
-        String unplaceableReason
+        String unplaceableReason,
+        CompoundTag blockEntityData,
+        PlacementRole role
 ) {
     public BlockPos relativePos() {
         return new BlockPos(x, y, z);
@@ -37,5 +40,31 @@ public record BlockTarget(
 
     public boolean fluid() {
         return fluidSource || fluidFlow;
+    }
+
+    public boolean hasBlockEntityData() {
+        return blockEntityData != null && !blockEntityData.isEmpty();
+    }
+
+    public boolean skipPlacement() {
+        return role.skipPlacement();
+    }
+
+    public boolean skipVerification() {
+        return role.skipVerification();
+    }
+
+    public boolean preprocessedPistonExtended() {
+        return role == PlacementRole.PISTON_EXTENDED_BASE;
+    }
+
+    public BlockTarget withRole(PlacementRole newRole) {
+        return new BlockTarget(x, y, z, state, blockId, primaryItem, extraItem, fluidSource, fluidFlow,
+                unplaceableReason, blockEntityData, newRole);
+    }
+
+    public BlockTarget withBlockEntityData(CompoundTag data) {
+        return new BlockTarget(x, y, z, state, blockId, primaryItem, extraItem, fluidSource, fluidFlow,
+                unplaceableReason, data, role);
     }
 }

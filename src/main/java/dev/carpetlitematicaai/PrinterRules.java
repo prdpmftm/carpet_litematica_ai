@@ -34,6 +34,10 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterAllowRestock = true;
 
+    /** 默认开启：允许把投影里的方块实体数据（告示牌、容器物品、旗帜等）写入对应方块实体。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterAllowBlockEntityNbt = true;
+
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterVerifyEachLayer = true;
 
@@ -42,6 +46,11 @@ public final class PrinterRules {
 
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterHopperSafeScaffold = true;
+
+    /** 补给点周围搜索箱子/木桶/潜影盒的水平/垂直半径（格）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
+            options = {"0", "1", "2", "3", "4", "6", "8"})
+    public static int fakeplayerPrinterSupplySearchRadius = 4;
 
     // 注意：Carpet 会把带 COMMAND 分类的 String 规则当成命令权限等级（ops/true/false/0-4）校验，
     // 所以这个枚举型字符串规则只放进模组自己的分类。

@@ -13,6 +13,7 @@ import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import dev.carpetlitematicaai.print.PrinterJob;
 import dev.carpetlitematicaai.print.PrinterManager;
+import dev.carpetlitematicaai.print.SupplyPointManager;
 import dev.carpetlitematicaai.region.RegionClip;
 import dev.carpetlitematicaai.region.RegionManager;
 import dev.carpetlitematicaai.region.RegionSelection;
@@ -123,6 +124,25 @@ public final class FakeplayerPrintCommand {
                                                 .executes(FakeplayerPrintCommand::originSet))))));
 
         root.then(Commands.literal("supply")
+                .then(Commands.literal("add")
+                        .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                                .suggests(FAKE_PLAYERS)
+                                .then(Commands.argument("x", IntegerArgumentType.integer())
+                                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                                .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                        .executes(FakeplayerPrintCommand::supplyAdd)
+                                                        .then(Commands.argument("label", StringArgumentType.greedyString())
+                                                                .executes(FakeplayerPrintCommand::supplyAdd)))))))
+                .then(Commands.literal("list")
+                        .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                                .suggests(FAKE_PLAYERS)
+                                .executes(FakeplayerPrintCommand::supplyList)))
+                .then(Commands.literal("remove")
+                        .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                                .suggests(FAKE_PLAYERS)
+                                .then(Commands.argument("indexOrLabel", StringArgumentType.greedyString())
+                                        .executes(FakeplayerPrintCommand::supplyRemove))))
+                // 兼容旧版单点语法：一次性替换为该假人的“默认”补给点。
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
                         .suggests(FAKE_PLAYERS)
                         .then(Commands.argument("x", IntegerArgumentType.integer())
@@ -188,6 +208,15 @@ public final class FakeplayerPrintCommand {
             reply(ctx, "流体源 " + s.sourceFluidCount() + "，流动流体元 " + s.flowFluidCount()
                     + "，无法用物品还原 " + (s.unplaceableCount() + s.unresolvedCount())
                     + "（未注册 " + s.unresolvedCount() + "）");
+            if (s.blockEntityDataCount() > 0) {
+                reply(ctx, "方块实体 NBT：" + s.blockEntityDataCount() + " 个可还原"
+                        + (dev.carpetlitematicaai.PrinterSettings.allowBlockEntityNbt() ? "" : "（规则当前关闭）"));
+            }
+            if (s.pairedMainCount() > 0 || s.preprocessedPistonCount() > 0) {
+                reply(ctx, "预处理：成对目标 " + s.pairedMainCount() + " 组，伸出活塞 "
+                        + s.preprocessedPistonCount() + " 个"
+                        + (s.skippedTargetCount() > 0 ? "，自动补全/跳过 " + s.skippedTargetCount() + " 个瞬时或副半格" : ""));
+            }
             reply(ctx, "红石：" + String.join("；", r.warnings().isEmpty() ? List.of("未发现侦测器链/红石风险") : r.warnings()));
             if (report.previewSources() > 0) {
                 reply(ctx, "流体预演：检查 " + report.previewSources() + " 个源，安全 " + report.previewSafe()
@@ -327,7 +356,11 @@ public final class FakeplayerPrintCommand {
         } else {
             reply(ctx, "子区域裁剪：关闭；本次目标 " + s.totalBlocks() + " 个");
         }
-        if (job.supplyPos() != null) reply(ctx, "补给点：" + job.supplyPos().toShortString());
+        if (!job.supplyPoints().isEmpty()) {
+            SupplyPointManager.SupplyPoint first = job.supplyPoints().get(0);
+            reply(ctx, "补给点：" + job.supplyPoints().size() + " 个，最近候选会按距离与库存自动选择；首个："
+                    + first.label() + " @ " + first.pos().toShortString());
+        }
         if (!s.warnings().isEmpty()) reply(ctx, "注意：投影含 " + s.warnings().size() + " 条加载警告/不支持项，status 会显示无法还原的方块");
         reply(ctx, "提示：主控假人需在打印区域附近（区块会按目标动态加载）；不要同时用 /player 控制这个假人。");
     }
@@ -532,6 +565,54 @@ public final class FakeplayerPrintCommand {
                 x + 0.5, y + 0.5, z + 0.5, 1, 0.0, 0.0, 0.0, 0.0);
     }
 
+    private static int supplyAdd(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        BlockPos pos = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        String label;
+        try {
+            label = StringArgumentType.getString(ctx, "label");
+        } catch (IllegalArgumentException ignored) {
+            label = "";
+        }
+        SupplyPointManager.SupplyPoint point = PrinterManager.addSupply(name, pos, label);
+        List<SupplyPointManager.SupplyPoint> points = PrinterManager.supplyPoints(name);
+        reply(ctx, "已为假人 " + name + " 添加补给点 #" + (points.indexOf(point) + 1)
+                + " " + point.label() + " @ " + point.pos().toShortString());
+        return 1;
+    }
+
+    private static int supplyList(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        List<SupplyPointManager.SupplyPoint> points = PrinterManager.supplyPoints(name);
+        if (points.isEmpty()) {
+            reply(ctx, "假人 " + name + " 还没有补给点；使用 /fakeplayerprint supply add " + name
+                    + " <x> <y> <z> [label]");
+            return 1;
+        }
+        reply(ctx, "假人 " + name + " 的补给点（搜索半径 "
+                + dev.carpetlitematicaai.PrinterSettings.supplySearchRadius() + "）：");
+        for (int i = 0; i < points.size(); i++) {
+            SupplyPointManager.SupplyPoint point = points.get(i);
+            reply(ctx, "  #" + (i + 1) + " " + point.label() + " @ " + point.pos().toShortString());
+        }
+        return 1;
+    }
+
+    private static int supplyRemove(CommandContext<CommandSourceStack> ctx) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        String target = StringArgumentType.getString(ctx, "indexOrLabel");
+        boolean removed = PrinterManager.removeSupply(name, target);
+        if (!removed) {
+            error(ctx, "假人 " + name + " 没有补给点 '" + target + "'；可用 supply list " + name + " 查看");
+            return 0;
+        }
+        reply(ctx, "已移除假人 " + name + " 的补给点 '" + target + "'");
+        return 1;
+    }
+
     private static int supply(CommandContext<CommandSourceStack> ctx) {
         String name = StringArgumentType.getString(ctx, "fakeplayerName");
         BlockPos pos = new BlockPos(
@@ -542,7 +623,8 @@ public final class FakeplayerPrintCommand {
         PrinterJob job = PrinterManager.getJob(name);
         ServerLevel level = job != null ? job.level() : ctx.getSource().getLevel();
         boolean container = level.isLoaded(pos) && level.getBlockEntity(pos) instanceof Container;
-        reply(ctx, (applied ? "已设置假人 " + name + " 当前任务的补给点 " : "已暂存假人 " + name + " 的补给点（start 时生效）")
+        reply(ctx, (applied ? "已设置假人 " + name + " 的默认补给点（旧版单点语法，会替换现有多点列表）"
+                : "已设置假人 " + name + " 的默认补给点（旧版单点语法，start 时生效）")
                 + "：" + pos.toShortString());
         reply(ctx, container ? "该坐标当前是容器。" : "警告：该坐标当前不是已加载的容器（箱子/潜影盒）；补货时会再次检查。");
         return 1;

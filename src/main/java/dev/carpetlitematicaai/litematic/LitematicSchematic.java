@@ -29,6 +29,10 @@ public final class LitematicSchematic {
     private final int flowFluidCount;
     private final int unplaceableCount;
     private final int unresolvedCount;
+    private final int blockEntityDataCount;
+    private final int pairedMainCount;
+    private final int preprocessedPistonCount;
+    private final int skippedTargetCount;
 
     public LitematicSchematic(String name, String author, String description, String fileName,
                               int sizeX, int sizeY, int sizeZ,
@@ -47,17 +51,26 @@ public final class LitematicSchematic {
             this.layers.add(new ArrayList<>());
         }
         int sources = 0, flows = 0, unplaceable = 0, unresolved = 0;
+        int blockEntities = 0, paired = 0, pistons = 0, skipped = 0;
         for (BlockTarget target : this.targets.values()) {
             this.layers.get(target.y()).add(target);
             if (target.fluidSource()) sources++;
             if (target.fluidFlow()) flows++;
             if (target.unresolved()) unresolved++;
-            else if (target.unplaceableReason() != null) unplaceable++;
+            else if (!target.skipPlacement() && target.unplaceableReason() != null) unplaceable++;
+            if (target.hasBlockEntityData()) blockEntities++;
+            if (target.role().isPairedMain()) paired++;
+            if (target.role() == PlacementRole.PISTON_EXTENDED_BASE) pistons++;
+            if (target.skipPlacement()) skipped++;
         }
         this.sourceFluidCount = sources;
         this.flowFluidCount = flows;
         this.unplaceableCount = unplaceable;
         this.unresolvedCount = unresolved;
+        this.blockEntityDataCount = blockEntities;
+        this.pairedMainCount = paired;
+        this.preprocessedPistonCount = pistons;
+        this.skippedTargetCount = skipped;
         this.warnings = Collections.unmodifiableList(new ArrayList<>(warnings));
         this.regionCount = regionCount;
         this.tileEntityCount = tileEntityCount;
@@ -80,6 +93,10 @@ public final class LitematicSchematic {
     public int flowFluidCount() { return flowFluidCount; }
     public int unplaceableCount() { return unplaceableCount; }
     public int unresolvedCount() { return unresolvedCount; }
+    public int blockEntityDataCount() { return blockEntityDataCount; }
+    public int pairedMainCount() { return pairedMainCount; }
+    public int preprocessedPistonCount() { return preprocessedPistonCount; }
+    public int skippedTargetCount() { return skippedTargetCount; }
     public int totalBlocks() { return targets.size(); }
 
     public List<BlockTarget> targetsInLayer(int layer) {

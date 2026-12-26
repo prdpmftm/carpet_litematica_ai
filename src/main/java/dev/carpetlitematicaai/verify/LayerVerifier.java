@@ -6,6 +6,7 @@ import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.FluidState;
 
@@ -78,6 +79,7 @@ public final class LayerVerifier {
     }
 
     public static Mismatch check(ServerLevel level, LitematicSchematic schematic, BlockPos anchor, BlockTarget target) {
+        if (target.skipVerification()) return null;
         BlockPos world = schematic.toWorld(anchor, target);
         BlockPos rel = target.relativePos();
         if (!level.isLoaded(world)) {
@@ -109,6 +111,12 @@ public final class LayerVerifier {
                         "等待源流体扩散：需要 " + target.blockId() + "，当前为 " + describe(actual));
             }
             // 流动流体的 level 会随更新变化，只要流体种类一致就认为可接受
+            return null;
+        }
+
+        // 伸出活塞预处理：底座按正确朝向放置为未伸出状态；红石随后伸出或保持收回都不算错误。
+        if (target.preprocessedPistonExtended() && actual.getBlock() == expected.getBlock()
+                && matchesPistonBaseExceptExtended(expected, actual)) {
             return null;
         }
 
@@ -149,6 +157,20 @@ public final class LayerVerifier {
             }
         }
         return sb.toString();
+    }
+
+    private static boolean matchesPistonBaseExceptExtended(BlockState expected, BlockState actual) {
+        if (!expected.hasProperty(PistonBaseBlock.EXTENDED)) return false;
+        Map<Property<?>, Comparable<?>> ev = expected.getValues();
+        Map<Property<?>, Comparable<?>> av = actual.getValues();
+        if (ev.size() != av.size()) return false;
+        for (Map.Entry<Property<?>, Comparable<?>> entry : ev.entrySet()) {
+            Property<?> prop = entry.getKey();
+            if (prop == PistonBaseBlock.EXTENDED) continue;
+            Comparable<?> other = av.get(prop);
+            if (other == null || !entry.getValue().equals(other)) return false;
+        }
+        return av.containsKey(PistonBaseBlock.EXTENDED);
     }
 
     public static String describe(BlockState state) {

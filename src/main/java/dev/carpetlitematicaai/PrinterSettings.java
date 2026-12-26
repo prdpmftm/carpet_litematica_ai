@@ -15,6 +15,7 @@ public final class PrinterSettings {
     public static boolean allowFluid() { return PrinterRules.fakeplayerPrinterAllowFluid; }
     public static boolean allowScaffold() { return PrinterRules.fakeplayerPrinterAllowScaffold; }
     public static boolean allowRestock() { return PrinterRules.fakeplayerPrinterAllowRestock; }
+    public static boolean allowBlockEntityNbt() { return PrinterRules.fakeplayerPrinterAllowBlockEntityNbt; }
     public static boolean verifyEachLayer() { return PrinterRules.fakeplayerPrinterVerifyEachLayer; }
     public static boolean redstoneSafety() { return PrinterRules.fakeplayerPrinterRedstoneSafety; }
     public static boolean hopperSafeScaffold() { return PrinterRules.fakeplayerPrinterHopperSafeScaffold; }
@@ -25,5 +26,9 @@ public final class PrinterSettings {
 
     public static int placeDelayTicks() {
         return Math.max(0, Math.min(100, PrinterRules.fakeplayerPrinterPlaceDelayTicks));
+    }
+
+    public static int supplySearchRadius() {
+        return Math.max(0, Math.min(8, PrinterRules.fakeplayerPrinterSupplySearchRadius));
     }
 }

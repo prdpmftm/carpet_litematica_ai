@@ -33,7 +33,6 @@ import java.util.stream.Stream;
  */
 public final class PrinterManager {
     private static final Map<String, PrinterJob> JOBS = new LinkedHashMap<>();
-    private static final Map<String, BlockPos> PENDING_SUPPLY = new LinkedHashMap<>();
     private static MinecraftServer server;
     private static Path schematicsDir;
     private static LitematicSchematic loadedSchematic;
@@ -46,7 +45,7 @@ public final class PrinterManager {
     public static void startServer(MinecraftServer s) {
         server = s;
         JOBS.clear();
-        PENDING_SUPPLY.clear();
+        SupplyPointManager.reset();
         loadedSchematic = null;
         loadedAnalysis = null;
         loadedFileName = "";
@@ -70,7 +69,6 @@ public final class PrinterManager {
             }
         }
         JOBS.clear();
-        PENDING_SUPPLY.clear();
         RegionManager.reset();
     }
 
@@ -234,8 +232,7 @@ public final class PrinterManager {
             throw new IOException("选区内没有可打印的投影目标方块");
         }
 
-        BlockPos supply = PENDING_SUPPLY.remove(playerName);
-        PrinterJob job = new PrinterJob(playerName, loadedSchematic, loadedAnalysis, level, anchor, supply, clip);
+        PrinterJob job = new PrinterJob(playerName, loadedSchematic, loadedAnalysis, level, anchor, clip);
         // 清理该假人正在进行的其它 Carpet ActionPack 动作，避免两套控制器抢同一个 forward/jump 输入
         try {
             ((ServerPlayerInterface) fake).getActionPack().stopAll();
@@ -264,17 +261,25 @@ public final class PrinterManager {
     }
 
     public static boolean setSupply(String playerName, BlockPos pos) {
+        SupplyPointManager.setLegacy(playerName, pos);
         PrinterJob job = JOBS.get(playerName);
         if (job != null) {
-            job.setSupply(pos);
+            job.onSupplyChanged();
             return true;
         }
-        PENDING_SUPPLY.put(playerName, pos.immutable());
         return false;
     }
 
-    public static BlockPos pendingSupply(String playerName) {
-        return PENDING_SUPPLY.get(playerName);
+    public static SupplyPointManager.SupplyPoint addSupply(String playerName, BlockPos pos, String label) {
+        return SupplyPointManager.add(playerName, pos, label);
+    }
+
+    public static List<SupplyPointManager.SupplyPoint> supplyPoints(String playerName) {
+        return SupplyPointManager.points(playerName);
+    }
+
+    public static boolean removeSupply(String playerName, String indexOrLabel) {
+        return SupplyPointManager.remove(playerName, indexOrLabel);
     }
 
 }

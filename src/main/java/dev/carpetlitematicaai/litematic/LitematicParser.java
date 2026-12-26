@@ -66,6 +66,7 @@ public final class LitematicParser {
         int regionCount = 0;
         int tileEntityCount = 0;
         int entityCount = 0;
+        int unattachedTileEntities = 0;
 
         for (String regionName : regions.keySet()) {
             CompoundTag region = regions.getCompound(regionName).orElse(null);
@@ -94,8 +95,27 @@ public final class LitematicParser {
                 globalMax[axis] = Math.max(globalMax[axis], max[axis]);
             }
 
-            tileEntityCount += region.getList("TileEntities").map(ListTag::size).orElse(0);
             entityCount += region.getList("Entities").map(ListTag::size).orElse(0);
+
+            // 1.21.11 的 Litematica 文件通常用 TileEntities；部分版本/转换工具写 BlockEntities。
+            Map<BlockPos, CompoundTag> regionBlockEntities = new LinkedHashMap<>();
+            for (String listName : List.of("TileEntities", "BlockEntities")) {
+                ListTag blockEntityList = region.getList(listName).orElse(null);
+                if (blockEntityList == null) continue;
+                tileEntityCount += blockEntityList.size();
+                for (int i = 0; i < blockEntityList.size(); i++) {
+                    CompoundTag blockEntity = blockEntityList.getCompound(i).orElse(null);
+                    if (blockEntity == null) continue;
+                    int[] local = readBlockEntityPos(blockEntity);
+                    if (local == null) {
+                        warnings.add("区域 " + regionName + " 的 " + listName + " 第 " + (i + 1)
+                                + " 项缺少有效坐标，已跳过");
+                        continue;
+                    }
+                    BlockPos rawPos = new BlockPos(min[0] + local[0], min[1] + local[1], min[2] + local[2]);
+                    regionBlockEntities.put(rawPos, blockEntity);
+                }
+            }
 
             ListTag paletteTag = region.getList("BlockStatePalette").orElse(null);
             long[] packed = region.getLongArray("BlockStates").orElse(null);
@@ -134,7 +154,7 @@ public final class LitematicParser {
                             if (id == null || id.equals("minecraft:air")) continue;
                             BlockPos raw = new BlockPos(min[0] + x, min[1] + y, min[2] + z);
                             rawTargets.put(raw, new BlockTarget(0, 0, 0, null, id, null, null,
-                                    false, false, "整合包缺少该方块，无法还原"));
+                                    false, false, "整合包缺少该方块，无法还原", null, PlacementRole.NORMAL));
                             continue;
                         }
                         if (state.isAir()) continue;
@@ -143,13 +163,16 @@ public final class LitematicParser {
                         if (previous != null) {
                             warnings.add("多个区域在 " + raw.toShortString() + " 重叠，采用后写入的区域");
                         }
-                        rawTargets.put(raw, createTarget(state));
+                        rawTargets.put(raw, createTarget(state, regionBlockEntities.get(raw)));
                     }
                 }
             }
             if (outOfRangeIndices > 0) {
                 warnings.add("区域 " + regionName + " 有 " + outOfRangeIndices
                         + " 个调色板索引越界（与 Litematica 一致按空气处理）");
+            }
+            for (BlockPos blockEntityPos : regionBlockEntities.keySet()) {
+                if (!rawTargets.containsKey(blockEntityPos)) unattachedTileEntities++;
             }
         }
 
@@ -166,7 +189,13 @@ public final class LitematicParser {
             int ny = raw.getY() - globalMin[1];
             int nz = raw.getZ() - globalMin[2];
             normalized.put(new BlockPos(nx, ny, nz), new BlockTarget(nx, ny, nz, t.state(), t.blockId(),
-                    t.primaryItem(), t.extraItem(), t.fluidSource(), t.fluidFlow(), t.unplaceableReason()));
+                    t.primaryItem(), t.extraItem(), t.fluidSource(), t.fluidFlow(), t.unplaceableReason(),
+                    t.blockEntityData(), t.role()));
+        }
+
+        normalized = SchematicPreprocessor.preprocess(normalized, warnings);
+        if (unattachedTileEntities > 0) {
+            warnings.add("有 " + unattachedTileEntities + " 个方块实体数据没有对应的可打印方块，已忽略");
         }
 
         if (warnings.size() > 64) {
@@ -178,7 +207,7 @@ public final class LitematicParser {
                 sizeX, sizeY, sizeZ, normalized, warnings, regionCount, tileEntityCount, entityCount);
     }
 
-    private static BlockTarget createTarget(BlockState state) {
+    private static BlockTarget createTarget(BlockState state, CompoundTag blockEntityData) {
         String id = ItemResolver.blockId(state.getBlock());
         boolean source = !state.getFluidState().isEmpty() && state.getFluidState().isSource();
         boolean flow = !state.getFluidState().isEmpty() && !state.getFluidState().isSource();
@@ -192,7 +221,34 @@ public final class LitematicParser {
             extra = ItemResolver.resolveExtra(state);
             reason = ItemResolver.unplaceableReason(state);
         }
-        return new BlockTarget(0, 0, 0, state, id, primary, extra, source, flow, reason);
+        return new BlockTarget(0, 0, 0, state, id, primary, extra, source, flow, reason,
+                blockEntityData == null ? null : blockEntityData.copy(), PlacementRole.NORMAL);
+    }
+
+    /** 兼容 1.21+ 的 x/y/z 与旧版 pos 三元组两种方块实体坐标写法。 */
+    private static int[] readBlockEntityPos(CompoundTag tag) {
+        if (tag.contains("x") && tag.contains("y") && tag.contains("z")) {
+            Optional<Integer> x = tag.getInt("x");
+            Optional<Integer> y = tag.getInt("y");
+            Optional<Integer> z = tag.getInt("z");
+            if (x.isPresent() && y.isPresent() && z.isPresent()) {
+                return new int[]{x.get(), y.get(), z.get()};
+            }
+        }
+        ListTag posList = tag.getList("pos").orElse(null);
+        if (posList != null && posList.size() >= 3) {
+            Optional<Integer> x = posList.getInt(0);
+            Optional<Integer> y = posList.getInt(1);
+            Optional<Integer> z = posList.getInt(2);
+            if (x.isPresent() && y.isPresent() && z.isPresent()) {
+                return new int[]{x.get(), y.get(), z.get()};
+            }
+        }
+        int[] posArray = tag.getIntArray("pos").orElse(null);
+        if (posArray != null && posArray.length >= 3) {
+            return new int[]{posArray[0], posArray[1], posArray[2]};
+        }
+        return null;
     }
 
     private static int[] readVector(CompoundTag tag, String what, String regionName) throws IOException {

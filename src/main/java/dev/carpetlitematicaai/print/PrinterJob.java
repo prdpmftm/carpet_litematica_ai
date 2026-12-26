@@ -5,9 +5,12 @@ import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.analysis.FluidSimulator;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
+import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.ItemResolver;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.litematic.PlacementRole;
+import dev.carpetlitematicaai.litematic.SchematicPreprocessor;
 import dev.carpetlitematicaai.movement.ServerNavigator;
 import dev.carpetlitematicaai.movement.ServerPathfinder;
 import dev.carpetlitematicaai.region.RegionClip;
@@ -19,15 +22,18 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.sounds.SoundSource;
-import net.minecraft.world.Container;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
@@ -88,7 +94,6 @@ public final class PrinterJob {
     private final int firstScopedLayer;
     private final int lastScopedLayer;
     private final BuildScheduler scheduler;
-    private BlockPos supplyPos;
 
     private State state = State.RUNNING;
     private String terminalReason = "";
@@ -123,6 +128,7 @@ public final class PrinterJob {
     private BlockPos activeTarget;
     private int activeSinceTick = 0;
     private Item restockItem;
+    private SupplyPointManager.SupplyPoint restockSupply;
     private int restockRetryAfter = 0;
 
     private ServerPlayer navigatorPlayer;
@@ -135,16 +141,18 @@ public final class PrinterJob {
     private int placedCount = 0;
     private int brokenCount = 0;
     private int actionCount = 0;
+    private int blockEntitiesApplied = 0;
+    private int blockEntitiesSkipped = 0;
+    private final Set<String> blockEntityNotices = new LinkedHashSet<>();
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
-                      ServerLevel level, BlockPos anchor, BlockPos supplyPos, RegionClip regionClip) {
+                      ServerLevel level, BlockPos anchor, RegionClip regionClip) {
         this.server = level.getServer();
         this.level = level;
         this.playerName = playerName;
         this.schematic = schematic;
         this.redstone = redstone;
         this.anchor = anchor.immutable();
-        this.supplyPos = supplyPos == null ? null : supplyPos.immutable();
         this.regionClip = regionClip;
         LinkedHashSet<BlockPos> scoped = new LinkedHashSet<>();
         for (BlockTarget target : schematic.targets().values()) {
@@ -180,7 +188,8 @@ public final class PrinterJob {
     public ServerLevel level() { return level; }
     public State state() { return state; }
     public String terminalReason() { return terminalReason; }
-    public BlockPos supplyPos() { return supplyPos; }
+    public BlockPos supplyPos() { return SupplyPointManager.primary(playerName); }
+    public List<SupplyPointManager.SupplyPoint> supplyPoints() { return SupplyPointManager.points(playerName); }
     public int currentLayer() { return Math.min(currentLayer, schematic.sizeY()); }
     public boolean finalizing() { return finalizing; }
     public int placedCount() { return placedCount; }
@@ -200,8 +209,7 @@ public final class PrinterJob {
         return true;
     }
 
-    public void setSupply(BlockPos pos) {
-        this.supplyPos = pos == null ? null : pos.immutable();
+    public void onSupplyChanged() {
         this.restockRetryAfter = 0;
         this.restockNotice = "";
     }
@@ -325,6 +333,7 @@ public final class PrinterJob {
             if (hardBlocked.containsKey(rel)) continue;
             BlockTarget target = schematic.targets().get(rel);
             if (target == null) continue;
+            if (target.skipPlacement()) continue;
             BlockPos world = schematic.toWorld(anchor, target);
 
             // 当前脚手架还在时，只复用能直接从脚手架位置够到的目标；够不到就等回收后去新区域。
@@ -433,7 +442,7 @@ public final class PrinterJob {
                 }
                 if (target.fluidSource() && !hasAllMaterials(player, target)) {
                     setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
-                    if (PrinterSettings.allowRestock() && supplyPos != null) {
+                    if (PrinterSettings.allowRestock() && SupplyPointManager.hasPoints(playerName)) {
                         restockSuggestion = firstMissingItem(player, target);
                     }
                     continue;
@@ -445,7 +454,7 @@ public final class PrinterJob {
                 }
                 if (!hasAllMaterials(player, target)) {
                     setWait(rel, WaitKind.HARD, "缺料：" + missingMaterialText(player, target));
-                    if (PrinterSettings.allowRestock() && supplyPos != null) {
+                    if (PrinterSettings.allowRestock() && SupplyPointManager.hasPoints(playerName)) {
                         restockSuggestion = firstMissingItem(player, target);
                     }
                     continue;
@@ -475,7 +484,7 @@ public final class PrinterJob {
                 }
                 return false;
             }
-            if (restockSuggestion != null && PrinterSettings.allowRestock() && supplyPos != null
+            if (restockSuggestion != null && PrinterSettings.allowRestock() && SupplyPointManager.hasPoints(playerName)
                     && tickCount >= restockRetryAfter) {
                 startRestock(restockSuggestion);
             }
@@ -535,6 +544,7 @@ public final class PrinterJob {
         for (BlockTarget target : schematic.targetsInLayer(currentLayer)) {
             BlockPos rel = target.relativePos();
             if (!scopedTargets.contains(rel)) continue;
+            if (target.skipPlacement()) continue;
             if (hardBlocked.containsKey(rel) || waitReasons.containsKey(rel)) continue;
             if (target.unresolved() || target.unplaceableReason() != null
                     || (!target.fluid() && target.primaryItem() == null)) continue;
@@ -923,12 +933,29 @@ public final class PrinterJob {
         if (!PrinterSettings.allowPlace()) return "放置权限关闭";
         if (!hasAllMaterials(player, target)) return "缺料";
 
-        BlockState expected = target.state();
+        BlockState expected = placementState(target);
         if (expected == null) return "方块无法识别";
+
+        Companion companion = companionFor(world, target);
+        if (companion != null) {
+            if (regionClip != null) {
+                BlockPos companionRel = schematic.toRelative(anchor, companion.pos());
+                if (companionRel == null || !scopedTargets.contains(companionRel)) {
+                    return "成对目标的另一半不在当前选区，已跳过放置";
+                }
+            }
+            String companionError = clearCompanionObstacle(player, companion);
+            if (companionError != null) return companionError;
+        }
 
         if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
             BlockState now = level.getBlockState(world);
             if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
+        }
+        if (companion != null && !level.getBlockState(companion.pos()).equals(companion.state())) {
+            if (!level.setBlock(companion.pos(), companion.state(), Block.UPDATE_ALL)) {
+                return "另一半方块放置失败：" + schematic.toRelative(anchor, companion.pos());
+            }
         }
 
         FluidState fluidState = expected.getFluidState();
@@ -951,7 +978,83 @@ public final class PrinterJob {
 
         level.playSound(null, world, expected.getSoundType().getPlaceSound(), SoundSource.BLOCKS,
                 1.0f, 0.8f + level.getRandom().nextFloat() * 0.2f);
+        applyBlockEntityData(player, target, world);
         return null;
+    }
+
+    private static BlockState placementState(BlockTarget target) {
+        BlockState state = target.state();
+        if (state != null && target.preprocessedPistonExtended()
+                && state.hasProperty(PistonBaseBlock.EXTENDED)) {
+            return state.setValue(PistonBaseBlock.EXTENDED, false);
+        }
+        return state;
+    }
+
+    private record Companion(BlockPos pos, BlockState state) {}
+
+    private Companion companionFor(BlockPos world, BlockTarget target) {
+        if (target.state() == null) return null;
+        if (target.role() == PlacementRole.BED_FOOT && target.state().getBlock() instanceof BedBlock) {
+            BlockPos headPos = world.relative(target.state().getValue(BedBlock.FACING));
+            BlockTarget headTarget = schematic.targets().get(schematic.toRelative(anchor, headPos));
+            BlockState headState = headTarget != null && headTarget.state() != null
+                    && headTarget.state().getBlock() instanceof BedBlock
+                    ? headTarget.state()
+                    : target.state().setValue(BedBlock.PART, BedPart.HEAD);
+            return new Companion(headPos, headState);
+        }
+        if (target.role() == PlacementRole.DOUBLE_LOWER
+                && SchematicPreprocessor.doubleHalf(target.state()) != null) {
+            BlockPos upperPos = world.above();
+            BlockTarget upperTarget = schematic.targets().get(schematic.toRelative(anchor, upperPos));
+            BlockState upperState = upperTarget != null && upperTarget.state() != null
+                    && SchematicPreprocessor.doubleHalf(upperTarget.state()) != null
+                    ? upperTarget.state()
+                    : SchematicPreprocessor.withDoubleHalf(target.state(), DoubleBlockHalf.UPPER);
+            return new Companion(upperPos, upperState);
+        }
+        return null;
+    }
+
+    private String clearCompanionObstacle(ServerPlayer player, Companion companion) {
+        BlockState actual = level.getBlockState(companion.pos());
+        if (actual.equals(companion.state())) return null;
+        if (actual.isAir()) return null;
+        if (!PrinterSettings.allowBreak()) {
+            return "成对目标的另一半位置被 " + LayerVerifier.describe(actual) + " 占用，且破坏权限关闭";
+        }
+        if (actual.getDestroySpeed(level, companion.pos()) < 0) {
+            return "成对目标的另一半位置被无法破坏的方块占用";
+        }
+        String error = breakBlock(player, companion.pos());
+        if (error != null) return error;
+        brokenCount++;
+        return null;
+    }
+
+    private void applyBlockEntityData(ServerPlayer player, BlockTarget target, BlockPos world) {
+        if (!target.hasBlockEntityData()) return;
+        BlockEntityDataSupport.ApplyResult result = BlockEntityDataSupport.apply(
+                level, world, target, player, PrinterSettings.allowBlockEntityNbt());
+        if (result.skippedByRule()) {
+            blockEntitiesSkipped++;
+            addBlockEntityNotice("方块实体数据写入已关闭（fakeplayerPrinterAllowBlockEntityNbt=false），已跳过");
+        } else if (result.applied()) {
+            blockEntitiesApplied++;
+            for (String warning : result.warnings()) {
+                addBlockEntityNotice(world.toShortString() + "：" + warning);
+                CarpetLitematicaAiMod.LOGGER.warn("方块实体 {}：{}", world.toShortString(), warning);
+            }
+        } else if (result.error() != null) {
+            blockEntitiesSkipped++;
+            addBlockEntityNotice(world.toShortString() + "：" + result.error());
+            CarpetLitematicaAiMod.LOGGER.warn("方块实体 {} 写入失败：{}", world.toShortString(), result.error());
+        }
+    }
+
+    private void addBlockEntityNotice(String notice) {
+        if (blockEntityNotices.size() < 6) blockEntityNotices.add(notice);
     }
 
     // ------------------------------------------------------------------
@@ -989,9 +1092,10 @@ public final class PrinterJob {
     }
 
     private void startRestock(Item item) {
-        if (!PrinterSettings.allowRestock() || supplyPos == null || item == null) return;
+        if (!PrinterSettings.allowRestock() || !SupplyPointManager.hasPoints(playerName) || item == null) return;
         if (tickCount < restockRetryAfter) return;
         restockItem = item;
+        restockSupply = null;
         restockNotice = "";
         stopNavigation();
         activeTarget = null;
@@ -1000,26 +1104,34 @@ public final class PrinterJob {
     private void tickRestock(ServerPlayer player) {
         Item item = restockItem;
         if (item == null) return;
-        if (!PrinterSettings.allowRestock() || supplyPos == null) {
+        if (!PrinterSettings.allowRestock() || !SupplyPointManager.hasPoints(playerName)) {
             restockItem = null;
+            restockSupply = null;
             restockRetryAfter = tickCount + 40;
             restockNotice = "自动补货被关闭";
             return;
         }
-        BlockPos supply = supplyPos;
+        if (restockSupply == null) {
+            SupplyPointManager.BestSupply best = SupplyPointManager.findBest(level, player, playerName, item);
+            if (best == null) {
+                restockItem = null;
+                restockRetryAfter = tickCount + 80;
+                restockNotice = "补给点附近没有可用的 " + MaterialHelper.itemName(item).getString()
+                        + "（已搜索箱子/木桶/潜影盒）";
+                return;
+            }
+            restockSupply = best.point();
+        }
+        SupplyPointManager.SupplyPoint supplyPoint = restockSupply;
+        BlockPos supply = supplyPoint.pos();
         if (!level.isLoaded(supply)) {
             ensureChunk(supply);
-            return;
-        }
-        if (!(level.getBlockEntity(supply) instanceof Container container)) {
-            restockItem = null;
-            restockRetryAfter = tickCount + 80;
-            restockNotice = "补给坐标不是容器（箱子/潜影盒等）";
             return;
         }
         if (!navigator.withinInteractReach(supply)) {
             if (!PrinterSettings.allowMove()) {
                 restockItem = null;
+                restockSupply = null;
                 restockRetryAfter = tickCount + 40;
                 restockNotice = "移动权限关闭，无法去补给点";
                 return;
@@ -1027,6 +1139,7 @@ public final class PrinterJob {
             ServerNavigator.Status status = navigator.tickTowards(level, supply);
             if (status == ServerNavigator.Status.NO_PATH) {
                 restockItem = null;
+                restockSupply = null;
                 restockRetryAfter = tickCount + 80;
                 restockNotice = "无法到达补给点";
             }
@@ -1036,12 +1149,29 @@ public final class PrinterJob {
 
         int needed = Math.min(64, countOutstandingMaterial(item));
         int capacity = MaterialHelper.capacityFor(player, new ItemStack(item));
-        int taken = MaterialHelper.withdraw(container, player, item, Math.min(needed, capacity));
+        int wanted = Math.min(needed, capacity);
+        SupplyPointManager.WithdrawResult result = SupplyPointManager.withdraw(
+                level, player, supplyPoint, item, wanted);
         restockItem = null;
+        restockSupply = null;
+        int taken = result.totalTaken();
         restockRetryAfter = tickCount + (taken > 0 ? 4 : 80);
-        restockNotice = taken > 0
-                ? "已从补给点取出 " + taken + " 个 " + MaterialHelper.itemName(item).getString()
-                : "补给点没有可取的 " + MaterialHelper.itemName(item).getString() + "，或背包已满";
+        String itemName = MaterialHelper.itemName(item).getString();
+        if (taken > 0) {
+            StringBuilder message = new StringBuilder("已从补给点 ").append(supplyPoint.label())
+                    .append(" ").append(supplyPoint.pos().toShortString())
+                    .append(" 取出 ").append(taken).append(" 个 ").append(itemName);
+            if (result.shulkerTaken() > 0) {
+                message.append("（其中 ").append(result.shulkerTaken()).append(" 个来自潜影盒");
+                if (!result.shulkerSources().isEmpty()) {
+                    message.append("：").append(result.shulkerSources().get(0).describe());
+                }
+                message.append("）");
+            }
+            restockNotice = message.toString();
+        } else {
+            restockNotice = "补给点附近没有可取的 " + itemName + "，或背包已满";
+        }
     }
 
     private int countOutstandingMaterial(Item item) {
@@ -1049,6 +1179,7 @@ public final class PrinterJob {
         for (BlockTarget target : schematic.targets().values()) {
             if (!scopedTargets.contains(target.relativePos())) continue;
             if (count >= 64) break;
+            if (target.skipPlacement()) continue;
             if (hardBlocked.containsKey(target.relativePos())) continue;
             boolean uses = target.primaryItem() == item || target.extraItem() == item;
             if (!uses) continue;
@@ -1431,6 +1562,11 @@ public final class PrinterJob {
             }
         }
 
+        if (schematic.pairedMainCount() > 0 || schematic.preprocessedPistonCount() > 0) {
+            lines.add("预处理：成对主目标 " + schematic.pairedMainCount() + " 个，伸出活塞 "
+                    + schematic.preprocessedPistonCount() + " 个"
+                    + (schematic.skippedTargetCount() > 0 ? "，跳过/补全 " + schematic.skippedTargetCount() + " 个副半格" : ""));
+        }
         lines.add("红石：" + (PrinterSettings.redstoneSafety() ? "防护开启" : "防护关闭")
                 + "，链 " + redstone.chainCount() + " 条/最长 " + redstone.longestChain()
                 + "，风险 " + redstone.riskyObservers().size());
@@ -1445,11 +1581,25 @@ public final class PrinterJob {
                     + (served > 0 ? "，已服务 " + served + " 个目标" : "")
                     + (thrash > 0 ? "，抖动重建 " + thrash + " 次" : ""));
         }
-        if (supplyPos != null) {
-            lines.add("补给点：" + supplyPos.toShortString());
+        List<SupplyPointManager.SupplyPoint> supplyPoints = SupplyPointManager.points(playerName);
+        if (!supplyPoints.isEmpty()) {
+            lines.add("补给点：" + supplyPoints.size() + " 个（搜索半径 " + PrinterSettings.supplySearchRadius() + "）");
+            int shown = 0;
+            for (int i = 0; i < supplyPoints.size() && shown < 4; i++, shown++) {
+                SupplyPointManager.SupplyPoint point = supplyPoints.get(i);
+                lines.add("  #" + (i + 1) + " " + point.label() + " @ " + point.pos().toShortString());
+            }
+            if (supplyPoints.size() > 4) lines.add("  ……还有 " + (supplyPoints.size() - 4) + " 个");
         }
-        if (schematic.tileEntityCount() > 0) {
-            lines.add("提示：投影含 " + schematic.tileEntityCount() + " 个方块实体 NBT，本模组只还原方块状态，不写入箱子/告示牌内容");
+        if (schematic.blockEntityDataCount() > 0) {
+            lines.add("方块实体：" + schematic.blockEntityDataCount() + " 个可还原；本次已写入 "
+                    + blockEntitiesApplied + "，跳过 " + blockEntitiesSkipped
+                    + (PrinterSettings.allowBlockEntityNbt() ? "" : "（规则已关闭）"));
+        } else if (schematic.tileEntityCount() > 0) {
+            lines.add("方块实体：投影含 " + schematic.tileEntityCount() + " 条数据，未匹配到可打印方块");
+        }
+        if (!blockEntityNotices.isEmpty()) {
+            for (String notice : blockEntityNotices) lines.add("  ! " + notice);
         }
         return lines;
     }
@@ -1496,6 +1646,7 @@ public final class PrinterJob {
         Map<Item, Integer> need = new LinkedHashMap<>();
         for (BlockTarget target : schematic.targets().values()) {
             if (!scopedTargets.contains(target.relativePos())) continue;
+            if (target.skipPlacement()) continue;
             if (hardBlocked.containsKey(target.relativePos())) continue;
             if (target.fluidFlow()) continue;
             BlockPos world = schematic.toWorld(anchor, target);

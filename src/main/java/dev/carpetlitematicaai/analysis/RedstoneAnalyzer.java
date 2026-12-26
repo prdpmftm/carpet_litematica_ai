@@ -136,7 +136,7 @@ public final class RedstoneAnalyzer {
             }
         }
         if (pistonHeads > 0) {
-            warnings.add("投影含 " + pistonHeads + " 个活塞伸出/移动状态，通常无法直接还原；建议先收回活塞再打印");
+            warnings.add("投影含 " + pistonHeads + " 个活塞伸出/移动状态，将预处理为未伸出底座并跳过活塞头/移动块");
         }
 
         return new RedstoneAnalysis(facings, frontTargets, cycles, risky, chainCount, longest,
