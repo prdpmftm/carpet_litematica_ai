@@ -456,21 +456,23 @@ public final class PrinterQuickScreen extends Screen {
             allSchematics = List.of();
             return;
         }
-        Path dir = minecraft.gameDirectory.toPath()
-                .resolve("config").resolve("carpet_litematica_ai").resolve("schematics");
-        if (!Files.isDirectory(dir)) {
-            allSchematics = List.of();
-            return;
+        Path gameDir = minecraft.gameDirectory.toPath();
+        List<Path> dirs = List.of(
+                gameDir.resolve("schematics"),
+                gameDir.resolve("config").resolve("carpet_litematica_ai").resolve("schematics")
+        );
+        java.util.Set<String> found = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Path dir : dirs) {
+            if (!Files.isDirectory(dir)) continue;
+            try (Stream<Path> stream = Files.walk(dir, 5)) {
+                stream.filter(Files::isRegularFile)
+                        .map(p -> dir.relativize(p).toString().replace('\\', '/'))
+                        .filter(name -> name.toLowerCase(Locale.ROOT).endsWith(".litematic"))
+                        .forEach(found::add);
+            } catch (IOException ignored) {
+            }
         }
-        try (Stream<Path> stream = Files.walk(dir, 3)) {
-            allSchematics = stream.filter(Files::isRegularFile)
-                    .map(p -> dir.relativize(p).toString().replace('\\', '/'))
-                    .filter(name -> name.toLowerCase(Locale.ROOT).endsWith(".litematic"))
-                    .sorted(String.CASE_INSENSITIVE_ORDER)
-                    .toList();
-        } catch (IOException e) {
-            allSchematics = List.of();
-        }
+        allSchematics = new ArrayList<>(found);
     }
 
     private List<String> filteredSchematics() {
