@@ -28,6 +28,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 /**
@@ -35,8 +37,10 @@ import java.util.stream.Stream;
  * 所有方法都应在服务器主线程调用。
  */
 public final class PrinterManager {
+    private static final int MAX_SCHEMATIC_SCAN_DEPTH = 5;
     private static final Map<String, PrinterJob> JOBS = new LinkedHashMap<>();
     private static MinecraftServer server;
+    private static Path litematicaSchematicsDir;
     private static Path schematicsDir;
     private static LitematicSchematic loadedSchematic;
     private static RedstoneAnalysis loadedAnalysis;
@@ -56,6 +60,7 @@ public final class PrinterManager {
         previewNote = "";
         RegionManager.reset();
         tickCounter = 0;
+        litematicaSchematicsDir = s.getServerDirectory().resolve("schematics");
         schematicsDir = s.getServerDirectory().resolve("config").resolve(CarpetLitematicaAiMod.MOD_ID).resolve("schematics");
         try {
             Files.createDirectories(schematicsDir);
@@ -63,7 +68,7 @@ public final class PrinterManager {
             CarpetLitematicaAiMod.LOGGER.error("无法创建投影目录 {}", schematicsDir, e);
         }
         TaskPersistence.init(s);
-        CarpetLitematicaAiMod.LOGGER.info("投影目录：{}", schematicsDir);
+        CarpetLitematicaAiMod.LOGGER.info("投影目录（优先 Litematica 目录）：{} | 备用：{}", litematicaSchematicsDir, schematicsDir);
     }
 
     public static void shutdown() {
@@ -122,8 +127,18 @@ public final class PrinterManager {
         return schematicsDir;
     }
 
-    public static Path resolveSchematic(String fileName) throws IOException {
-        if (schematicsDir == null) throw new IOException("服务器尚未启动");
+    public static Path litematicaSchematicsDir() {
+        return litematicaSchematicsDir;
+    }
+
+    private static List<Path> schematicSearchDirs() {
+        List<Path> dirs = new ArrayList<>(2);
+        if (litematicaSchematicsDir != null) dirs.add(litematicaSchematicsDir);
+        if (schematicsDir != null && !schematicsDir.equals(litematicaSchematicsDir)) dirs.add(schematicsDir);
+        return dirs;
+    }
+
+    private static String normalizeSchematicName(String fileName) throws IOException {
         String name = fileName == null ? "" : fileName.trim();
         if (name.isEmpty()) throw new IOException("文件名不能为空");
         if (name.length() >= 2) {
@@ -136,39 +151,58 @@ public final class PrinterManager {
         name = name.replace('\\', '/');
         if (name.isEmpty()) throw new IOException("文件名不能为空");
         if (name.startsWith("/") || name.contains(":")) {
-            throw new IOException("文件名不能是绝对路径或包含盘符；请把投影放到 " + schematicsDir);
+            throw new IOException("文件名不能是绝对路径或包含盘符；请把投影放到 "
+                    + litematicaSchematicsDir + " 或 " + schematicsDir);
         }
         if (!name.toLowerCase(Locale.ROOT).endsWith(".litematic")) {
             name += ".litematic";
         }
-        Path base = schematicsDir.toAbsolutePath().normalize();
-        Path absoluteCandidate = base.resolve(name).normalize();
-        if (!absoluteCandidate.startsWith(base)) {
-            throw new IOException("不允许访问投影目录之外的路径");
+        return name;
+    }
+
+    public static Path resolveSchematic(String fileName) throws IOException {
+        if (schematicsDir == null && litematicaSchematicsDir == null) throw new IOException("服务器尚未启动");
+        String name = normalizeSchematicName(fileName);
+        Path fallback = null;
+        for (Path dir : schematicSearchDirs()) {
+            Path base = dir.toAbsolutePath().normalize();
+            Path absoluteCandidate = base.resolve(name).normalize();
+            if (!absoluteCandidate.startsWith(base)) {
+                throw new IOException("不允许访问投影目录之外的路径");
+            }
+            Path candidate = dir.resolve(name).normalize();
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+            if (fallback == null) {
+                fallback = candidate;
+            }
         }
-        return schematicsDir.resolve(name).normalize();
+        return fallback;
     }
 
     public static List<String> listSchematics() {
-        if (schematicsDir == null || !Files.isDirectory(schematicsDir)) return List.of();
-        try (Stream<Path> stream = Files.walk(schematicsDir, 3)) {
-            return stream.filter(Files::isRegularFile)
-                    .map(p -> schematicsDir.relativize(p).toString().replace('\\', '/'))
-                    .filter(name -> name.endsWith(".litematic"))
-                    .sorted()
-                    .toList();
-        } catch (IOException e) {
-            return List.of();
+        Set<String> found = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Path dir : schematicSearchDirs()) {
+            if (!Files.isDirectory(dir)) continue;
+            try (Stream<Path> stream = Files.walk(dir, MAX_SCHEMATIC_SCAN_DEPTH)) {
+                stream.filter(Files::isRegularFile)
+                        .map(p -> dir.relativize(p).toString().replace('\\', '/'))
+                        .filter(name -> name.toLowerCase(Locale.ROOT).endsWith(".litematic"))
+                        .forEach(found::add);
+            } catch (IOException ignored) {
+            }
         }
+        return List.copyOf(found);
     }
 
     public static LoadReport loadSchematic(MinecraftServer s, String fileName, ServerLevel previewLevel, BlockPos previewAnchor) throws IOException {
         if (schematicsDir == null) startServer(s);
-        Path path = resolveSchematic(fileName);
+        String normalizedName = normalizeSchematicName(fileName);
+        Path path = resolveSchematic(normalizedName);
         if (!Files.isRegularFile(path)) {
-            String attempted = path.toString().replace('\\', '/');
-            throw new IOException("找不到投影文件：'" + attempted + "'（已按规范化文件名查找；请把 .litematic 放到 "
-                    + schematicsDir + "）");
+            throw new IOException("找不到投影文件：'" + normalizedName + "'（已自动查找 Litematica 目录 "
+                    + litematicaSchematicsDir + " 及备用目录 " + schematicsDir + "）");
         }
         LitematicSchematic schematic = LitematicParser.load(path);
         RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
@@ -197,7 +231,7 @@ public final class PrinterManager {
 
         loadedSchematic = schematic;
         loadedAnalysis = analysis;
-        loadedFileName = path.getFileName().toString();
+        loadedFileName = normalizedName;
         previewNote = note;
         return new LoadReport(schematic, analysis, sources, safe, unsafe, note);
     }

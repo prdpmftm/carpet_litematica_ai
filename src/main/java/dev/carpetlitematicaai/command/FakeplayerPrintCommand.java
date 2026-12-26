@@ -723,12 +723,11 @@ public final class FakeplayerPrintCommand {
             return 1;
         }
         if (PrinterManager.loadedSchematic() == null) {
-            reply(ctx, "尚未加载投影。使用 /fakeplayerprint load <file>；投影目录：" + PrinterManager.schematicsDir());
-            if (PrinterManager.schematicsDir() != null && Files.isDirectory(PrinterManager.schematicsDir())) {
-                List<String> files = PrinterManager.listSchematics();
-                reply(ctx, files.isEmpty() ? "投影目录为空。" : "可用文件：" + String.join(", ", files.stream().limit(10).toList())
-                        + (files.size() > 10 ? " ..." : ""));
-            }
+            reply(ctx, "尚未加载投影。使用 /fakeplayerprint load <file>；投影目录（优先 Litematica）："
+                    + PrinterManager.litematicaSchematicsDir() + "，备用：" + PrinterManager.schematicsDir());
+            List<String> files = PrinterManager.listSchematics();
+            reply(ctx, files.isEmpty() ? "投影目录为空。" : "可用文件：" + String.join(", ", files.stream().limit(10).toList())
+                    + (files.size() > 10 ? " ...（共 " + files.size() + " 个）" : ""));
         } else {
             LitematicSchematic s = PrinterManager.loadedSchematic();
             reply(ctx, "当前投影：'" + s.name() + "'（" + PrinterManager.loadedFileName() + "），"
