@@ -1,5 +1,50 @@
 # 更新日志
 
+## 0.0.9-beta
+
+### 新增
+
+- **雪地脚手架**：
+  - 细分 1 层薄雪、2–7 层厚雪、8 层雪和雪块；薄雪直接替换，厚雪只在 `fakeplayerPrinterAllowBreak=true` 时清理，否则安全跳过。
+  - 8 层雪/雪块作为完整支撑，脚手架放在其上方一格；1.21.11 的 8 层雪实际碰撞面为 14/16，已特殊处理。
+  - 放置后校验方块确实是 `minecraft:scaffolding`；失败原因带 `SNOW_LAYER_BLOCKED` 诊断。
+- **多假人脚手架仲裁**：
+  - 新增 `CollabTaskContext`、`TaskReservationManager`、`ScaffoldReservationManager`，按 `(x,z)` 柱位独占脚手架搭建/使用 owner，维护 TTL、`activeUsers` / `dependentUsers` 与方向。
+  - 基座搜索避开其他假人预约的柱位；目标/脚手架服务前检查其他玩家占用；不再拆他人正在使用或本任务未登记的脚手架。
+- **脚手架上升与登顶平台**：
+  - 寻路补全柱内向上节点；`ServerNavigator` 增加 `ALIGN_CENTER → CLIMB_UP → EXIT_PLATFORM`，到顶层后松开跳跃/潜行并横向走出到平台。
+  - `fakeplayerPrinterAllowScaffold=false` 时仍可攀爬已有脚手架；上升/下降/待离开期间禁止提前到达/放置，并暂停该柱拆搭回收。
+- **2–8+ 假人多假人协作**：
+  - 新增 `/fakeplayerprint join <假人> <主假人>`，共享目标/脚手架租约、`FluidFlowCache`、红石分析与共享逐层屏障。
+  - 目标独占租约含 owner/过期时间/优先级；暂停、停止、离线、卡死或超时无进展时自动释放，其他健康假人接管。
+  - 按当前层有效目标数量划分小簇并均衡分配；`SECTOR` 优先本区，`NEAREST_SPREAD` 用最近目标 + 密度惩罚；支持在本区无目标/被占用时工作窃取。
+  - 其他活跃假人的当前格、面向下一格和活动目标作为寻路软障碍；同一 tick 按“脚手架移动/出口 > 关键放置 > 租约数 > UUID”确定顺序。
+  - `LAYER_ASC` 共享层只有整层全局校验通过（仅允许跨层 SOFT 等待）才推进；离线/暂停/缺料/卡死成员不会永久拖住屏障。
+  - `status` 新增协作状态（`BUILDING/MOVING/RESTOCKING/YIELDING/WAITING/STALLED`）、目标/脚手架租约数、`waitingFor`、柱位占用与方向。
+
+### 规则与指令
+
+- `fakeplayerPrinterAllowCollab`（默认 `true`）
+- `fakeplayerPrinterCollabMode`（默认 `SECTOR`，可选 `SECTOR` / `NEAREST_SPREAD`）
+- `fakeplayerPrinterCollabLeaseTicks`（默认 `100`）
+- `fakeplayerPrinterCollabClusterSize`（默认 `4`）
+- `fakeplayerPrinterCollabMaxWaitTicks`（默认 `60`）
+- `/fakeplayerprint join <fakeplayerName> <hostFakeplayerName>`
+
+### 变更
+
+- 版本号更新为 `0.0.9-beta`；新增 `test_collab.litematic`、`test_collab_tower.litematic` 两个测试投影。
+- `README.md`、`docs/DEVELOPMENT.md` 更新雪层/脚手架上升/协作规则、指令、状态与回归记录。
+
+### 验证
+
+- 雪地：1 层薄雪（关闭破坏）可替换；3 层厚雪（允许破坏）先清理后建塔；3 层厚雪（关闭破坏）安全跳过并给出 `SNOW_LAYER_BLOCKED`；雪块和 8 层雪保持且脚手架在其上方，均完成目标。
+- 脚手架争抢：3 个假人同时面对高目标/同一区域脚手架，日志中每根柱位同一时刻只有一个 owner；3 人通过排队/分流完成，无同列重复搭建。
+- 脚手架登顶：预建柱体与平台，关闭新建脚手架，假人最终脚部 y=-53 站在平台上并完成目标。
+- 多假人大型建筑：`test_collab`（160 目标、5 层）在 `SECTOR` 与 `NEAREST_SPREAD` 下均 3 人完成，最终层 HARD=0、SOFT=0。
+- 故障接管：3 人任务中 1 人下线，其余 2 人完成 `test_rails` 50/50；另在 160 目标生存协作中只给 2 人材料（64 + 96）、第 3 人 0 材料，缺料成员放置 0，其余 2 人完成 160/160，逐层与最终校验通过。
+- 0.0.8 回归：`test_fluid_order` 79/79、HARD=0、SOFT=0，水源/含水/海带海草顺序保持。
+
 ## 0.0.8-beta
 
 ### 新增

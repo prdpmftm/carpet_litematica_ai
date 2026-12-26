@@ -51,6 +51,29 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
     public static boolean fakeplayerPrinterHopperSafeScaffold = true;
 
+    /** 允许通过 join 让多个假人协作同一个投影任务。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterAllowCollab = true;
+
+    /** 任务独占租约超时（tick）；也用于协作目标的无进展释放。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
+            options = {"20", "40", "60", "80", "100", "120", "160", "200"})
+    public static int fakeplayerPrinterCollabLeaseTicks = 100;
+
+    /** 小簇认领大小（相邻目标数量）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
+            options = {"2", "3", "4", "6", "8"})
+    public static int fakeplayerPrinterCollabClusterSize = 4;
+
+    /** 等待其他假人/破锁超时阈值（tick）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
+            options = {"20", "40", "60", "80", "100", "120"})
+    public static int fakeplayerPrinterCollabMaxWaitTicks = 60;
+
+    @Rule(categories = {CATEGORY},
+            options = {"SECTOR", "NEAREST_SPREAD"})
+    public static String fakeplayerPrinterCollabMode = "SECTOR";
+
     /** 补给点周围搜索箱子/木桶/潜影盒的水平/垂直半径（格）。 */
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
             options = {"0", "1", "2", "3", "4", "6", "8"})

@@ -2,6 +2,8 @@ package dev.carpetlitematicaai.print;
 
 import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.PrinterSettings;
+import dev.carpetlitematicaai.collab.CollabTaskContext;
+import dev.carpetlitematicaai.movement.ScaffoldSupport;
 import dev.carpetlitematicaai.movement.ServerNavigator;
 import dev.carpetlitematicaai.movement.ServerPathfinder;
 import net.minecraft.core.BlockPos;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.Collection;
 
 /**
  * 临时脚手架管理器：在够不到高处方块时，于目标附近寻找一个可到达的基座，
@@ -67,6 +70,9 @@ public final class ScaffoldManager {
     private final List<BlockPos> bridgeSupports = new ArrayList<>();
     private int bridgeIndex = 0;
     private int bridgeJumpRetries;
+    private CollabTaskContext collab;
+    private String ownerName = "";
+    private final Set<BlockPos> reservedColumns = new LinkedHashSet<>();
 
     public boolean hasPlan() {
         return phase != Phase.IDLE;
@@ -114,6 +120,14 @@ public final class ScaffoldManager {
         return tracker;
     }
 
+    public void setCollab(CollabTaskContext context, String ownerName) {
+        this.collab = context;
+        this.ownerName = ownerName == null ? "" : ownerName;
+        if (collab != null && hasPlan() && reservedColumns.isEmpty()) {
+            reserveExistingColumns();
+        }
+    }
+
     /** 脚手架放置/移除时通知流体缓存等监听器。 */
     public void setBlockChangeListener(Consumer<BlockPos> listener) {
         this.blockChangeListener = listener == null ? pos -> {} : listener;
@@ -149,13 +163,22 @@ public final class ScaffoldManager {
             startErrorTick = 1;
             return false;
         }
+        if (collab != null) {
+            Predicate<BlockPos> baseForbidden = forbidden;
+            forbidden = pos -> baseForbidden.test(pos)
+                    || collab.isScaffoldReservedByOther(ownerName, pos.getX(), pos.getZ());
+        }
         List<BlockPos> path = ServerPathfinder.findTowerBase(level, start, targetWorld, MAX_TOWER_HEIGHT, forbidden);
         if (path.isEmpty()) {
-            error = "找不到可搭脚手架的基座（需要目标下方 1-48 格内有空气柱，且水平距离 ≤3）";
+            error = thickSnowBelow(level, targetWorld) && !PrinterSettings.allowBreak()
+                    ? "找不到可搭脚手架的基座（SNOW_LAYER_BLOCKED：厚雪层需要 fakeplayerPrinterAllowBreak=true）"
+                    : "找不到可搭脚手架的基座（需要目标下方 1-48 格内有空气柱，且水平距离 ≤3）";
             return false;
         }
         BlockPos chosenBase = path.get(path.size() - 1);
-        int height = targetWorld.getY() - 1 - chosenBase.getY();
+        int snowLift = ScaffoldSupport.isFullSnowLayer(level.getBlockState(chosenBase)) ? 1 : 0;
+        int firstScaffoldY = chosenBase.getY() + snowLift;
+        int height = targetWorld.getY() - 1 - firstScaffoldY;
         if (height < 1 || height > MAX_TOWER_HEIGHT) {
             error = "脚手架高度 " + height + " 超出范围 1-" + MAX_TOWER_HEIGHT;
             return false;
@@ -165,11 +188,15 @@ public final class ScaffoldManager {
                     + MaterialHelper.count(player, Items.SCAFFOLDING) + "）";
             return false;
         }
+        if (collab != null && !reserveColumns(Set.of(chosenBase))) {
+            error = "脚手架柱 " + chosenBase.getX() + "," + chosenBase.getZ() + " 已被其他假人占用";
+            return false;
+        }
         this.target = targetWorld.immutable();
         this.base = chosenBase.immutable();
         this.towerX = chosenBase.getX();
         this.towerZ = chosenBase.getZ();
-        this.baseY = chosenBase.getY();
+        this.baseY = firstScaffoldY;
         this.topBlockY = targetWorld.getY() - 2;
         this.buildY = baseY;
         this.currentTopY = -1;
@@ -212,6 +239,11 @@ public final class ScaffoldManager {
             error = "目标已在交互距离内";
             return false;
         }
+        Predicate<BlockPos> baseForbidden = forbidden;
+        if (collab != null) {
+            forbidden = pos -> baseForbidden.test(pos)
+                    || collab.isScaffoldReservedByOther(ownerName, pos.getX(), pos.getZ());
+        }
         BridgePlan plan = buildBridgePlan(level, start, targetWorld, true, forbidden);
         if (plan == null) plan = buildBridgePlan(level, start, targetWorld, false, forbidden);
         if (plan == null) {
@@ -222,6 +254,10 @@ public final class ScaffoldManager {
         if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) {
             error = "缺少脚手架（搭桥至少需要 " + needed + " 个 minecraft:scaffolding，当前 "
                     + MaterialHelper.count(player, Items.SCAFFOLDING) + "）";
+            return false;
+        }
+        if (collab != null && !reserveColumns(plan.supportNeeded())) {
+            error = "脚手架桥柱位已被其他假人占用";
             return false;
         }
         this.mode = Mode.BRIDGE;
@@ -263,7 +299,7 @@ public final class ScaffoldManager {
                 || !ServerPathfinder.isBodySpace(level, firstWalk.above())) {
             return null;
         }
-        if (!level.getBlockState(start).isAir() || forbidden.test(start)) return null;
+        if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(start)) || forbidden.test(start)) return null;
         if (ServerPathfinder.isHazardBlock(level.getBlockState(start.below()))) return null;
         supports.add(start.immutable());
         int scaffoldRun = 1;
@@ -293,7 +329,7 @@ public final class ScaffoldManager {
             }
             if (!ServerPathfinder.isStandable(level, next)) {
                 BlockState supportState = level.getBlockState(support);
-                if (!supportState.isAir()) return null;
+                if (!ScaffoldSupport.isScaffoldCellReady(supportState)) return null;
                 if (forbidden.test(support)) return null;
                 if (ServerPathfinder.isHazardBlock(level.getBlockState(support.below()))) return null;
                 supports.add(support.immutable());
@@ -312,8 +348,14 @@ public final class ScaffoldManager {
     /** 每 tick 推进搭/拆脚手架。只在 {@link #hasPlan()} 时调用。 */
     public void tick(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (phase == Phase.IDLE) return;
+        if (collab != null && !reservedColumns.isEmpty()
+                && !collab.ownsAllScaffolds(ownerName, reservedColumns)) {
+            fail("脚手架柱租约失效或被其他假人接管");
+            return;
+        }
         if (navigator != null
-                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired())
+                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
+                || navigator.isScaffoldingExitRequired())
                 && phase != Phase.READY) {
             // 下降是当前脚手架柱的正当用途，拆/搭动作让位给 Navigator。
             return;
@@ -437,14 +479,9 @@ public final class ScaffoldManager {
 
     private String placeBridgeSupport(ServerLevel level, ServerPlayer player, BlockPos goal) {
         BlockPos support = goal.below();
-        if (!level.getBlockState(support).isAir()) {
-            return "桥面位置被占用：" + support.toShortString();
-        }
         if (!hasScaffold(player)) return "缺少脚手架（minecraft:scaffolding）";
-        if (!level.setBlock(support, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL)) {
-            return "服务器拒绝放置桥面脚手架：" + support.toShortString();
-        }
-        blockChangeListener.accept(support);
+        String placeError = placeScaffoldCell(level, support);
+        if (placeError != null) return placeError;
         if (!player.isCreative() && !MaterialHelper.consumeOne(player, Items.SCAFFOLDING)) {
             level.setBlock(support, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
             blockChangeListener.accept(support);
@@ -500,6 +537,9 @@ public final class ScaffoldManager {
         }
         if (PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pending, player)
                 || PlayerOccupancy.otherPlayerInBlock(level, pending, player, true)) {
+            return;
+        }
+        if (collab != null && !collab.canTeardownScaffold(ownerName, pending.getX(), pending.getZ())) {
             return;
         }
         BlockPos pos = bridgeSupports.remove(bridgeSupports.size() - 1);
@@ -581,11 +621,16 @@ public final class ScaffoldManager {
         if (!jumpIssued) {
             if (!player.onGround()) return;
             if (!feetCell(player).equals(current)) {
-                fail("假人离开了脚手架基座列（" + current.toShortString() + "）");
-                return;
+                boolean onSnowBelow = buildY == baseY && base != null
+                        && feetCell(player).equals(base)
+                        && ScaffoldSupport.isFullSnowLayer(level.getBlockState(base));
+                if (!onSnowBelow) {
+                    fail("假人离开了脚手架基座列（" + current.toShortString() + "）");
+                    return;
+                }
             }
-            if (!level.getBlockState(current).isAir()) {
-                fail("脚手架位置被占用：" + current.toShortString());
+            if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(current))) {
+                fail("SNOW_LAYER_BLOCKED：脚手架位置被占用或雪层不可清理：" + current.toShortString());
                 return;
             }
             if (!level.getBlockState(current.above()).isAir()
@@ -626,15 +671,11 @@ public final class ScaffoldManager {
             fail("缺少脚手架（minecraft:scaffolding）");
             return;
         }
-        if (!level.getBlockState(current).isAir()) {
-            fail("脚手架位置被占用：" + current.toShortString());
+        String placeError = placeScaffoldCell(level, current);
+        if (placeError != null) {
+            fail(placeError);
             return;
         }
-        if (!level.setBlock(current, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL)) {
-            fail("服务器拒绝放置脚手架：" + current.toShortString());
-            return;
-        }
-        blockChangeListener.accept(current);
         if (!player.isCreative()) {
             // 前面已检查数量，正常不会失败
             if (!MaterialHelper.consumeOne(player, Items.SCAFFOLDING)) {
@@ -694,6 +735,13 @@ public final class ScaffoldManager {
             }
             return;
         }
+        if (collab != null && !collab.canTeardownScaffold(ownerName, pos.getX(), pos.getZ())) {
+            if (phaseTicks > TEARDOWN_TIMEOUT) {
+                error = "其他假人仍在使用脚手架柱，暂缓拆除";
+                finishTeardown();
+            }
+            return;
+        }
 
         boolean nearHopper = PrinterSettings.hopperSafeScaffold() && HopperSafety.nearHopperForScaffold(level, pos);
         if (nearHopper) {
@@ -743,6 +791,7 @@ public final class ScaffoldManager {
     }
 
     private void finishTeardown() {
+        releaseReservations();
         if (tracked && base != null) {
             tracker.onTowerReleased(base, lastGameTime);
             tracked = false;
@@ -813,6 +862,9 @@ public final class ScaffoldManager {
                             || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
                         continue;
                     }
+                    if (collab != null && !collab.canTeardownScaffold(ownerName, pos.getX(), pos.getZ())) {
+                        continue;
+                    }
                     level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
                     blockChangeListener.accept(pos);
                     tracker.onScaffoldRemoved(base, pos, level.getGameTime());
@@ -851,6 +903,9 @@ public final class ScaffoldManager {
                     || PlayerOccupancy.otherPlayerInBlock(level, pos, player, true)) {
                 continue;
             }
+            if (collab != null && !collab.canTeardownScaffold(ownerName, pos.getX(), pos.getZ())) {
+                continue;
+            }
             level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
             blockChangeListener.accept(pos);
             tracker.onScaffoldRemoved(base, pos, level.getGameTime());
@@ -867,6 +922,91 @@ public final class ScaffoldManager {
 
     private BlockPos baseAt(int y) {
         return new BlockPos(towerX, y, towerZ);
+    }
+
+    private static boolean thickSnowBelow(ServerLevel level, BlockPos target) {
+        int minY = Math.max(level.getMinY(), target.getY() - MAX_TOWER_HEIGHT - 2);
+        for (int x = target.getX() - 3; x <= target.getX() + 3; x++) {
+            for (int z = target.getZ() - 3; z <= target.getZ() + 3; z++) {
+                for (int y = target.getY() - 1; y >= minY; y--) {
+                    if (ScaffoldSupport.isThickSnow(level.getBlockState(new BlockPos(x, y, z)))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean reserveColumns(Collection<BlockPos> positions) {
+        List<BlockPos> added = new ArrayList<>();
+        for (BlockPos pos : positions) {
+            BlockPos column = new BlockPos(pos.getX(), 0, pos.getZ());
+            if (reservedColumns.contains(column)) continue;
+            if (!collab.tryReserveScaffold(ownerName, pos.getX(), pos.getZ())) {
+                for (BlockPos rollback : added) {
+                    collab.releaseScaffold(ownerName, rollback.getX(), rollback.getZ());
+                    reservedColumns.remove(rollback);
+                }
+                return false;
+            }
+            reservedColumns.add(column);
+            added.add(column);
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 预约脚手架柱 ({},{})", ownerName, pos.getX(), pos.getZ());
+        }
+        return true;
+    }
+
+    private void reserveExistingColumns() {
+        if (collab == null || reservedColumns.size() > 0) return;
+        Set<BlockPos> columns = new LinkedHashSet<>();
+        if (mode == Mode.BRIDGE) {
+            columns.addAll(bridgeNeedsSupport);
+            columns.addAll(bridgeSupports);
+        } else if (base != null) {
+            columns.add(base);
+        }
+        if (!columns.isEmpty() && !reserveColumns(columns)) {
+            error = "脚手架柱位已被其他假人占用";
+        }
+    }
+
+    private void releaseReservations() {
+        if (collab != null) {
+            for (BlockPos column : reservedColumns) {
+                collab.releaseScaffold(ownerName, column.getX(), column.getZ());
+            }
+        }
+        reservedColumns.clear();
+    }
+
+    /**
+     * 在指定格放脚手架。1 层薄雪直接替换；2-7 层厚雪在允许破坏时先清掉；
+     * 8 层雪/雪块不能替换，只能作为上方支撑。放后必须确认方块确实是脚手架。
+     */
+    private String placeScaffoldCell(ServerLevel level, BlockPos pos) {
+        BlockState state = level.getBlockState(pos);
+        if (!ScaffoldSupport.isScaffoldCellReady(state)) {
+            if (ScaffoldSupport.isFullSnowSupport(state)) {
+                return "SNOW_LAYER_BLOCKED：完整雪面应作为上方支撑，不能替换：" + pos.toShortString();
+            }
+            return "脚手架位置被占用：" + pos.toShortString();
+        }
+        if (ScaffoldSupport.isThickSnow(state)) {
+            if (!PrinterSettings.allowBreak()) {
+                return "SNOW_LAYER_BLOCKED：厚雪层需要 fakeplayerPrinterAllowBreak=true：" + pos.toShortString();
+            }
+            if (!level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
+                return "服务器拒绝清理雪层：" + pos.toShortString();
+            }
+            blockChangeListener.accept(pos);
+        }
+        if (!level.setBlock(pos, Blocks.SCAFFOLDING.defaultBlockState(), Block.UPDATE_ALL)) {
+            return "服务器拒绝放置脚手架：" + pos.toShortString();
+        }
+        blockChangeListener.accept(pos);
+        if (!level.getBlockState(pos).is(Blocks.SCAFFOLDING)) {
+            return "SNOW_LAYER_BLOCKED：脚手架放置后未保留在 " + pos.toShortString();
+        }
+        return null;
     }
 
     private static BlockPos feetCell(ServerPlayer player) {

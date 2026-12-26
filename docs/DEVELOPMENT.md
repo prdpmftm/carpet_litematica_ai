@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.8-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.8-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.9-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.9-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。
@@ -210,6 +210,19 @@ src/main/java/dev/carpetlitematicaai/
 - `ServerNavigator` 新增下降状态：先在柱中心附近对齐，再 `setSneaking(true)` 下降；到达路径中最后一段脚手架节点的 Y 后松开潜行，切到出口索引并水平走出；`isArrived`、`tickTowards`、`tickToCell` 在下降或尚未离开柱体时都不判定到达。
 - `PrinterJob` 在下降/待离开阶段不会用 `navigator.withinInteractReach` 抢占放置；`ScaffoldManager` 与 `requestScaffoldTeardown` 在这两个阶段暂停该柱的拆/搭/回收。
 
+### 10.2 雪层脚手架
+
+- 新增 `ScaffoldSupport`：区分 1 层薄雪、2–7 层厚雪、8 层雪和雪块。1 层薄雪永远可替换；2–7 层仅 `fakeplayerPrinterAllowBreak=true` 时清理；8 层雪和雪块作为完整支撑，脚手架放在其上方。
+- 8 层雪在 1.21.11 的实际碰撞高度是 14/16（不是满格）；`ServerPathfinder.isStandable` 允许站在任意雪层上，但 `isTowerBase` 只在可替换雪层/8 层雪上选择基座。8 层雪基座在 `ScaffoldManager` 中按“基座格上方一格”起塔，保留下方雪层。
+- 放脚手架前统一走 `ScaffoldManager.placeScaffoldCell`：厚雪清理、薄雪替换、放后确认方块确实是 `minecraft:scaffolding`；失败返回 `SNOW_LAYER_BLOCKED` 原因。
+- `isTowerBase`/`isStandable` 还会识别雪块和 8 层雪为完整支撑；桥接支撑格复用同一套清理/替换逻辑。
+
+### 10.3 脚手架上升与登顶
+
+- `ServerPathfinder` 继续提供柱内向上节点；`isScaffoldAscentStep` 要求目标格是脚手架，避免把普通跳跃误判成攀爬。
+- `ServerNavigator` 增加 `ALIGN_CENTER → CLIMB_UP → EXIT_PLATFORM`：先水平对中，再持续按住跳跃并保持向心微调；到达顶层后松开跳跃/潜行、切到出口索引，横向移动到实体平台。下降/上升/待离开任一阶段都不提前判定到达或允许 `PrinterJob` 放置。
+- `PrinterJob.canInteractNow` 与 `ScaffoldManager` 的暂停条件同时覆盖下降、上升、待离开；`fakeplayerPrinterAllowScaffold=false` 只禁止新建临时脚手架，不阻止沿已有脚手架攀爬。
+
 ---
 
 ## 11. 补给与材料
@@ -352,7 +365,7 @@ src/main/java/dev/carpetlitematicaai/
 
 ### 16.4 测试辅助文件
 
-- `scripts/make_test_schematics.py`：生成 16 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥、铁轨、告示牌、当层放水、放水顺序/含水/水生植物）。
+- `scripts/make_test_schematics.py`：生成 18 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥、铁轨、告示牌、当层放水、放水顺序/含水/水生植物、9×5×9 协作石墙、3 个高目标的协作脚手架争抢）。
 - `scripts/rcon.py`：测试服用的极简 RCON 客户端。
 - `examples/schematics/`：生成好的测试投影。
 
@@ -471,7 +484,45 @@ tp Builder 360 64 1
 
 - `test_fluid_order` 的调色板为 7 项（3 位），首次运行暴露了 `getPacked` 跨 64 位时把下一字左移 `bits - endOffset` 的错误；已按 Litematica 实际实现改为 `endOffset`，同时验证了旧测试投影。
 - 含水方块的水化只修改 `waterlogged`，不会破坏/重放方块实体数据；生存模式缺桶时保持干态等待，符合“先干放、后水化”的顺序。
-- 水生植物不会创造水，必须等目标格已有水；当前当层门禁也覆盖下层遗留的含水/植物，并在最后一层复查。当前只做轻量多假人占用检查，没有完整协作任务/共享解锁系统。
+- 水生植物不会创造水，必须等目标格已有水；当前当层门禁也覆盖下层遗留的含水/植物，并在最后一层复查。0.0.8 当时只做轻量多假人占用检查，0.0.9 已扩展为任务/脚手架租约与层屏障。
+
+### 16.9 0.0.9-beta 雪地脚手架、脚手架上升与多假人协作回归
+
+环境同 16.5。本轮在 `0.0.8-beta` 基础上修改并实测：
+
+| 测试 | 设置 | 结果 |
+|---|---|---|
+| 1 层薄雪、关闭破坏 | `test_tower`，地面铺 `snow[layers=1]`，`allowBreak=false` | 目标完成；基座雪格被脚手架替换，清理后该格为空气，邻近雪层保留 |
+| 3 层厚雪、允许破坏 | 地面铺 `snow[layers=3]`，`allowBreak=true` | 目标完成；基座雪层先被清理，清理后基座格为空气，邻近雪层保留 |
+| 3 层厚雪、关闭破坏 | 同上，`allowBreak=false` | 不放置任何脚手架；最终阻塞原因明确为 `SNOW_LAYER_BLOCKED：厚雪层需要 fakeplayerPrinterAllowBreak=true` |
+| 雪块支撑 | 地面铺 `snow_block`，玩家站在上方 | 目标完成；雪块保持，脚手架放在雪块上方，清理后上方为空气 |
+| 8 层雪支撑 | 地面铺 `snow[layers=8]`，玩家实际站在 14/16 碰撞面 | 目标完成；8 层雪保持，脚手架放在其上方一格并清理；验证了 8 层雪不能当普通雪替换 |
+| 已有脚手架上平台 | 5×5 平台（面 y=-53）+ 8 格脚手架柱（y=-60..-53），目标 `(3202,-51,102)`，`allowScaffold=false` | 假人沿柱上升并最终脚部 y=-53 站在平台，完成 1/1，未新建脚手架；验证了 `ALIGN_CENTER → CLIMB_UP → EXIT_PLATFORM` |
+| 3 假人脚手架争抢 | `test_collab_tower`，3 个高目标，清除地面并保留受限落脚平台 | 3/3 完成；日志中 3 根脚手架柱各只有一个 owner，三个假人排队/分流使用柱位，未出现同列重复搭建 |
+| 单目标争抢 | `test_tower`，3 个假人同时启动/加入 | 主假人放置 1，其余 2 人放置 0；目标租约阻止重复认领；全部最终校验通过 |
+| 大型分层协作（SECTOR） | `test_collab`（9×5×9 石墙，160 目标，5 层），3 假人，`CollabMode=SECTOR` | 3 人均完成，最终层 5/5 校验 HARD=0、SOFT=0；放置数约 41/59/60（多次运行有波动），层屏障未卡死 |
+| 大型分层协作（NEAREST_SPREAD） | 同上，`CollabMode=NEAREST_SPREAD` | 3 人均完成，最终层 5/5 校验 HARD=0；放置数约 55/51/54 |
+| 单人离线接管 | `test_rails` 3 假人，1 人被 `kill` 下线 | 离线假人任务停住并显示“假人不在线”；其余 2 人接管完成 50/50，逐层与最终校验 HARD=0；离线假人的目标租约超时释放 |
+| 单人缺料接管 | `test_collab` 160 目标，生存，3 假人，仅 Builder 64 石、Alpha 96 石，Beta 0 石，无补给 | Builder 放置 64、Alpha 放置 96、Beta 放置 0；Beta 标记缺料并被租约/屏障排除，其余 2 人完成 160/160，第 5 层校验 HARD=0、SOFT=0 |
+| 0.0.8 流体回归 | `test_fluid_order`，最终 0.0.9 代码 | 79/79 完成；放置 81、破坏 49；HARD=0、SOFT=0；水源、含水、海带/海草顺序保持 |
+
+说明：
+
+- 8 层雪在 1.21.11 的实际碰撞高度是 14/16；测试中假人脚部为 `y=-59.125`。实现把 8 层雪作为完整支撑，并在其上方起塔，保留雪层。
+- 脚手架柱位日志（`预约脚手架柱`）用于核对并发：同列不会出现第二个 owner；其他假人通过等待、改选目标或另选柱位分流。
+- 协作状态（租约、脚手架柱、共享层）只在当前服务器进程内有效，重启后要重新 `join`。
+
+---
+
+## 17. 多假人协作（0.0.9）
+
+- `CollabTaskContext` 由 `/fakeplayerprint join <成员> <主假人>` 创建/复用，成员共享投影/锚点/选区、`FluidFlowCache`、红石分析和 1 个共享层。
+- `TaskReservationManager` 管理目标独占租约：`owner`、`acquiredAt`、`expiresAt`、`priority`。任务在选择前检查他人租约，选中时原子认领；活跃目标每 tick 刷新，暂停/停止/让出时释放，离线/卡死时超时释放。
+- `ScaffoldReservationManager` 按 `(x,z)` 柱位管理搭建 owner、TTL、`activeUsers` / `dependentUsers` 与 `CLIMBING/DESCENDING/IDLE`；`ScaffoldManager` 在寻基座时避开他人预约，建/拆前做原子复核，下降/上升/离开柱体期间暂停。
+- 分配：`SECTOR` 按各 Y 层的 scoped 目标排序后用 `CollabClusterSize` 切小簇，按已分配目标数量选择最轻成员；`NEAREST_SPREAD` 只用距离和密度惩罚。目标选择把“非本区”作为次级排序，允许在本区无目标或被占用时工作窃取。
+- 防扎堆/防堵：候选代价加每个 6 格内其他活跃假人的密度惩罚；`ServerPathfinder.setSoftObstacles` 把其他假人当前格、面向下一格和活动目标作为高代价软障碍；`PrinterManager.tick` 先按“脚手架移动/出口 > 关键放置 > 租约数 > UUID”对同 tick 任务排序。
+- 层屏障：`PrinterJob.advanceLayer` 调用 `CollabTaskContext.tryAdvanceLayer`，由 `LayerVerifier` 对整层做全局校验；跳过集合只取可用成员中非“权限/其他玩家/协作”的 SOFT 等待。未完成目标、缺料、阻塞、占用/权限等待都会阻塞屏障。共享层推进后其他成员在 `tickCollab` 中同步。
+- 防一人拖累：`isCollabAvailable` 排除离线/暂停/缺料/卡死/让出/完成中的成员；目标租约和无进展超时会释放，健康成员通过正常候选选择接管。`collabStateName` 输出 `BUILDING/MOVING/RESTOCKING/YIELDING/WAITING/STALLED`，并在 `status` 中显示目标/脚手架租约数、`waitingFor` 和柱位占用。
 
 ---
 

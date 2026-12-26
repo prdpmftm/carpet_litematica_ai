@@ -3,9 +3,11 @@ package dev.carpetlitematicaai.print;
 import carpet.fakes.ServerPlayerInterface;
 import carpet.patches.EntityPlayerMPFake;
 import dev.carpetlitematicaai.CarpetLitematicaAiMod;
+import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.analysis.FluidSimulator;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
 import dev.carpetlitematicaai.analysis.RedstoneAnalyzer;
+import dev.carpetlitematicaai.collab.CollabTaskContext;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicParser;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
@@ -21,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -80,6 +83,11 @@ public final class PrinterManager {
         if (JOBS.isEmpty()) return;
         tickCounter++;
         List<PrinterJob> snapshot = new ArrayList<>(JOBS.values());
+        if (snapshot.stream().anyMatch(job -> job.collab() != null)) {
+            // 同一 tick 中先处理高优先级假人，保证同时争抢目标/脚手架时裁决确定。
+            snapshot.sort(Comparator.comparingLong(PrinterJob::collabPriority).reversed()
+                    .thenComparing(PrinterJob::collabTieKey));
+        }
         for (PrinterJob job : snapshot) {
             try {
                 job.tick(s);
@@ -258,6 +266,55 @@ public final class PrinterManager {
         }
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
+        return job;
+    }
+
+    /** 让一个新假人加入已有任务，共享目标/脚手架租约、流体缓存与层屏障。 */
+    public static PrinterJob joinJob(String memberName, String hostName) throws IOException {
+        if (server == null) throw new IOException("服务器尚未启动");
+        if (!PrinterSettings.allowCollab()) {
+            throw new IOException("协作已关闭（fakeplayerPrinterAllowCollab=false）");
+        }
+        PrinterJob host = JOBS.get(hostName);
+        if (host == null) {
+            throw new IOException("找不到主任务假人 " + hostName + "；请先 start 一个打印任务");
+        }
+        if (host.state() != PrinterJob.State.RUNNING && host.state() != PrinterJob.State.PAUSED) {
+            throw new IOException("主任务假人 " + hostName + " 的任务已结束或不可恢复");
+        }
+        if (memberName == null || memberName.equals(hostName)) {
+            throw new IOException("不能让自己加入自己的协作任务");
+        }
+        PrinterJob existing = JOBS.get(memberName);
+        if (existing != null && (existing.state() == PrinterJob.State.RUNNING
+                || existing.state() == PrinterJob.State.PAUSED)) {
+            throw new IOException("假人 " + memberName + " 已有进行中的打印任务");
+        }
+        ServerPlayer player = server.getPlayerList().getPlayerByName(memberName);
+        if (player == null) {
+            throw new IOException("找不到玩家 " + memberName + "；请先 /player " + memberName + " spawn");
+        }
+        if (!(player instanceof EntityPlayerMPFake fake)) {
+            throw new IOException(memberName + " 不是 Carpet 假人（EntityPlayerMPFake）");
+        }
+        if (fake.level() != host.level()) {
+            throw new IOException("成员与主任务不在同一维度");
+        }
+        CollabTaskContext context = host.collab();
+        if (context == null) {
+            context = new CollabTaskContext(host);
+            context.addMember(host);
+        }
+        PrinterJob job = new PrinterJob(memberName, host.schematic(), host.redstone(), host.level(),
+                host.anchor(), host.regionClip(), context);
+        job.setBuildOrderOverride(host.buildOrder());
+        context.addMember(job);
+        try {
+            ((ServerPlayerInterface) fake).getActionPack().stopAll();
+        } catch (Throwable ignored) {
+        }
+        JOBS.put(memberName, job);
+        TaskPersistence.remove(memberName);
         return job;
     }
 

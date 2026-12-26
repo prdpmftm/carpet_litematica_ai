@@ -99,6 +99,13 @@ public final class FakeplayerPrintCommand {
                                         .then(Commands.argument("z", IntegerArgumentType.integer())
                                                 .executes(FakeplayerPrintCommand::start))))));
 
+        root.then(Commands.literal("join")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .then(Commands.argument("hostFakeplayerName", StringArgumentType.word())
+                                .suggests(JOB_NAMES)
+                                .executes(FakeplayerPrintCommand::join))));
+
         root.then(Commands.literal("pos1")
                 .executes(ctx -> setPosHere(ctx, true))
                 .then(Commands.argument("x", IntegerArgumentType.integer())
@@ -252,6 +259,20 @@ public final class FakeplayerPrintCommand {
             return 1;
         } catch (Exception e) {
             error(ctx, "加载失败：" + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int join(CommandContext<CommandSourceStack> ctx) {
+        String member = StringArgumentType.getString(ctx, "fakeplayerName");
+        String host = StringArgumentType.getString(ctx, "hostFakeplayerName");
+        try {
+            PrinterJob job = PrinterManager.joinJob(member, host);
+            reply(ctx, "假人 " + member + " 已加入 " + host + " 的协作任务（锚点 " + job.anchor().toShortString()
+                    + "，当前层 " + job.currentLayer() + "），共享目标/脚手架租约、流体缓存与逐层屏障");
+            return 1;
+        } catch (Exception e) {
+            error(ctx, "加入协作失败：" + e.getMessage());
             return 0;
         }
     }
@@ -721,7 +742,9 @@ public final class FakeplayerPrintCommand {
             reply(ctx, "任务列表：");
             for (PrinterJob job : PrinterManager.jobs()) {
                 List<String> lines = job.statusLines();
-                reply(ctx, "  - " + job.playerName() + "：" + lines.get(0) + (lines.size() > 1 ? "；" + lines.get(1) : ""));
+                reply(ctx, "  - " + job.playerName() + "：" + lines.get(0)
+                        + (job.collab() != null ? "；协作=" + job.collabStateName() : "")
+                        + (lines.size() > 1 ? "；" + lines.get(1) : ""));
             }
         }
         if (!PrinterManager.pendingTaskNames().isEmpty()) {

@@ -1,0 +1,361 @@
+package dev.carpetlitematicaai.collab;
+
+import dev.carpetlitematicaai.PrinterSettings;
+import dev.carpetlitematicaai.analysis.FluidFlowCache;
+import dev.carpetlitematicaai.collab.ScaffoldReservationManager.ColumnKey;
+import dev.carpetlitematicaai.collab.ScaffoldReservationManager.Direction;
+import dev.carpetlitematicaai.litematic.BlockTarget;
+import dev.carpetlitematicaai.litematic.LitematicSchematic;
+import dev.carpetlitematicaai.print.PrinterJob;
+import dev.carpetlitematicaai.verify.LayerVerifier;
+import dev.carpetlitematicaai.verify.Mismatch;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 同一投影协作任务共享的上下文：目标/脚手架租约、流体缓存、当前层屏障与工作分配。
+ * 所有方法都在服务端主线程调用；成员任务只保存引用，不创建线程。
+ */
+public final class CollabTaskContext {
+    private final ServerLevel level;
+    private final LitematicSchematic schematic;
+    private final BlockPos anchor;
+    private final Set<BlockPos> scopedTargets;
+    private final int lastScopedLayer;
+    private final FluidFlowCache fluidCache;
+    private final Map<String, PrinterJob> members = new LinkedHashMap<>();
+    private final TaskReservationManager targetReservations = new TaskReservationManager();
+    private final ScaffoldReservationManager scaffoldReservations = new ScaffoldReservationManager();
+    private int sharedLayer;
+    private final Map<Integer, Map<BlockPos, String>> preferredByLayer = new HashMap<>();
+    private String preferredSignature = "";
+    private int lastBarrierHard;
+
+    public CollabTaskContext(PrinterJob host) {
+        this.level = host.level();
+        this.schematic = host.schematic();
+        this.anchor = host.anchor();
+        this.scopedTargets = Set.copyOf(host.scopedTargets());
+        this.lastScopedLayer = host.lastScopedLayer();
+        this.fluidCache = host.fluidCache();
+        this.sharedLayer = host.currentLayer();
+    }
+
+    public ServerLevel level() { return level; }
+    public LitematicSchematic schematic() { return schematic; }
+    public BlockPos anchor() { return anchor; }
+    public Set<BlockPos> scopedTargets() { return scopedTargets; }
+    public FluidFlowCache fluidCache() { return fluidCache; }
+    public int sharedLayer() { return sharedLayer; }
+    public int lastScopedLayer() { return lastScopedLayer; }
+    public int lastBarrierHard() { return lastBarrierHard; }
+    public Map<String, PrinterJob> members() { return Map.copyOf(members); }
+
+    public void addMember(PrinterJob job) {
+        if (job == null) return;
+        members.put(job.playerName(), job);
+        job.attachCollab(this);
+        preferredSignature = "";
+        preferredByLayer.clear();
+    }
+
+    public void removeMember(PrinterJob job) {
+        if (job == null) return;
+        String name = job.playerName();
+        targetReservations.releaseAll(name);
+        scaffoldReservations.releaseAll(name);
+        members.remove(name);
+        preferredSignature = "";
+        preferredByLayer.clear();
+    }
+
+    public boolean isEmpty() {
+        return members.isEmpty();
+    }
+
+    private long now() {
+        return level.getGameTime();
+    }
+
+    // ------------------------------------------------------------------
+    // 目标独占租约
+    // ------------------------------------------------------------------
+
+    public boolean tryClaimTarget(PrinterJob job, BlockPos rel) {
+        return targetReservations.tryAcquire(rel, job.playerName(), now(),
+                PrinterSettings.collabLeaseTicks(), (int) Math.min(Integer.MAX_VALUE, job.collabPriority()));
+    }
+
+    public boolean refreshTarget(PrinterJob job, BlockPos rel) {
+        return targetReservations.refresh(rel, job.playerName(), now(), PrinterSettings.collabLeaseTicks());
+    }
+
+    public void releaseTarget(PrinterJob job, BlockPos rel) {
+        targetReservations.release(rel, job.playerName());
+    }
+
+    public void releaseAllTargets(PrinterJob job) {
+        targetReservations.releaseAll(job.playerName());
+    }
+
+    public boolean ownsTarget(PrinterJob job, BlockPos rel) {
+        String owner = targetReservations.ownerOf(rel, now());
+        return owner != null && owner.equals(job.playerName());
+    }
+
+    public String targetOwner(BlockPos rel) {
+        return targetReservations.ownerOf(rel, now());
+    }
+
+    public int targetLeaseCount(PrinterJob job) {
+        return targetReservations.countFor(job.playerName(), now());
+    }
+
+    public boolean refreshActiveTarget(PrinterJob job) {
+        BlockPos active = job.activeTarget();
+        if (active == null) return true;
+        return refreshTarget(job, active);
+    }
+
+    // ------------------------------------------------------------------
+    // 脚手架柱预约 / 通行 / 引用计数
+    // ------------------------------------------------------------------
+
+    public boolean tryReserveScaffold(PrinterJob job, int x, int z) {
+        long ttl = Math.max(80, PrinterSettings.collabLeaseTicks() * 2L);
+        return scaffoldReservations.tryReserve(job.playerName(), x, z, now(), ttl,
+                (int) Math.min(Integer.MAX_VALUE, job.collabPriority()));
+    }
+
+    public boolean tryReserveScaffold(String ownerName, int x, int z) {
+        long ttl = Math.max(80, PrinterSettings.collabLeaseTicks() * 2L);
+        return scaffoldReservations.tryReserve(ownerName, x, z, now(), ttl, 0);
+    }
+
+    public boolean isScaffoldReservedByOther(PrinterJob job, int x, int z) {
+        return scaffoldReservations.isReservedByOther(job.playerName(), x, z, now());
+    }
+
+    public boolean isScaffoldReservedByOther(String ownerName, int x, int z) {
+        return scaffoldReservations.isReservedByOther(ownerName, x, z, now());
+    }
+
+    public boolean ownsScaffold(PrinterJob job, int x, int z) {
+        return scaffoldReservations.isOwnedBy(job.playerName(), x, z, now());
+    }
+
+    public boolean ownsScaffold(String ownerName, int x, int z) {
+        return scaffoldReservations.isOwnedBy(ownerName, x, z, now());
+    }
+
+    public boolean ownsAllScaffolds(String ownerName, Set<BlockPos> columns) {
+        long now = now();
+        for (BlockPos column : columns) {
+            if (!scaffoldReservations.isOwnedBy(ownerName, column.getX(), column.getZ(), now)) return false;
+        }
+        return true;
+    }
+
+    public void releaseScaffold(PrinterJob job, int x, int z) {
+        scaffoldReservations.release(job.playerName(), x, z);
+    }
+
+    public void releaseScaffold(String ownerName, int x, int z) {
+        scaffoldReservations.release(ownerName, x, z);
+    }
+
+    public void releaseAllScaffolds(PrinterJob job) {
+        scaffoldReservations.releaseAll(job.playerName());
+    }
+
+    public boolean refreshScaffolds(PrinterJob job) {
+        long ttl = Math.max(80, PrinterSettings.collabLeaseTicks() * 2L);
+        long now = now();
+        boolean all = true;
+        for (ColumnKey column : scaffoldReservations.columnsForOwner(job.playerName(), now)) {
+            all &= scaffoldReservations.refresh(job.playerName(), column.x(), column.z(), now, ttl);
+        }
+        return all;
+    }
+
+    public boolean canTeardownScaffold(PrinterJob job, int x, int z) {
+        return scaffoldReservations.canTeardown(job.playerName(), x, z, now());
+    }
+
+    public boolean canTeardownScaffold(String ownerName, int x, int z) {
+        return scaffoldReservations.canTeardown(ownerName, x, z, now());
+    }
+
+    public int scaffoldActiveUsers(int x, int z) {
+        return scaffoldReservations.activeUsers(x, z, now());
+    }
+
+    public int scaffoldLeaseCount(PrinterJob job) {
+        return scaffoldReservations.countFor(job.playerName(), now());
+    }
+
+    public void setScaffoldDirection(PrinterJob job, int x, int z, Direction direction) {
+        scaffoldReservations.setDirection(job.playerName(), x, z, direction, now());
+    }
+
+    public void updateScaffoldMovement(PrinterJob job, int x, int z, Direction direction) {
+        long now = now();
+        for (ColumnKey column : scaffoldReservations.columnsForOwner(job.playerName(), now)) {
+            scaffoldReservations.setDirection(job.playerName(), column.x(), column.z(), Direction.IDLE, now);
+        }
+        if (direction != Direction.IDLE) {
+            scaffoldReservations.setDirection(job.playerName(), x, z, direction, now);
+        }
+    }
+
+    public String scaffoldSummary(PrinterJob job) {
+        List<ColumnKey> columns = scaffoldReservations.columnsForOwner(job.playerName(), now());
+        if (columns.isEmpty()) return "无";
+        StringBuilder text = new StringBuilder();
+        for (ColumnKey column : columns) {
+            ScaffoldReservationManager.Reservation r = scaffoldReservations.get(column.x(), column.z(), now());
+            if (r == null) continue;
+            if (text.length() > 0) text.append("；");
+            text.append('(').append(column.x()).append(',').append(column.z()).append(')')
+                    .append(" 占用").append(r.activeUserCount()).append("人")
+                    .append("，方向").append(r.direction().name());
+        }
+        return text.length() == 0 ? "无" : text.toString();
+    }
+
+    // ------------------------------------------------------------------
+    // 层级屏障
+    // ------------------------------------------------------------------
+
+    public boolean tryAdvanceLayer(PrinterJob requester, int layer) {
+        if (layer < sharedLayer) return true;
+        if (layer > sharedLayer) return false;
+        Set<BlockPos> skip = new HashSet<>();
+        for (PrinterJob member : members.values()) {
+            if (member.isCollabAvailable()) skip.addAll(member.collabBarrierSkips());
+        }
+        List<Mismatch> mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, layer, skip, skip,
+                target -> scopedTargets.contains(target.relativePos()));
+        int hard = 0;
+        for (Mismatch mismatch : mismatches) {
+            if (mismatch.kind() == Mismatch.Kind.HARD) hard++;
+        }
+        lastBarrierHard = hard;
+        if (hard > 0) return false;
+        if (layer < lastScopedLayer) sharedLayer = Math.max(sharedLayer, layer + 1);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // 分区与防扎堆
+    // ------------------------------------------------------------------
+
+    private List<PrinterJob> assignableMembers() {
+        List<PrinterJob> result = new ArrayList<>();
+        for (PrinterJob member : members.values()) {
+            if (member.isCollabAvailable()) result.add(member);
+        }
+        result.sort(Comparator.comparing(PrinterJob::playerName));
+        return result;
+    }
+
+    public String preferredOwner(BlockPos rel) {
+        if (PrinterSettings.collabMode() == CollabMode.NEAREST_SPREAD) return null;
+        List<PrinterJob> active = assignableMembers();
+        if (active.isEmpty()) return null;
+        String signature = active.stream().map(PrinterJob::playerName).reduce("", (a, b) -> a + '|' + b);
+        if (!signature.equals(preferredSignature)) {
+            preferredSignature = signature;
+            preferredByLayer.clear();
+        }
+        Map<BlockPos, String> owners = preferredByLayer.computeIfAbsent(rel.getY(),
+                layer -> buildAssignmentsForLayer(layer, active));
+        return owners.get(rel);
+    }
+
+    private Map<BlockPos, String> buildAssignmentsForLayer(int layer, List<PrinterJob> active) {
+        List<BlockPos> targets = new ArrayList<>();
+        for (BlockTarget target : schematic.targetsInLayer(layer)) {
+            if (scopedTargets.contains(target.relativePos())) targets.add(target.relativePos());
+        }
+        targets.sort(Comparator.comparingInt((BlockPos p) -> p.getZ())
+                .thenComparingInt(p -> p.getX())
+                .thenComparingInt(p -> p.getY()));
+        int clusterSize = PrinterSettings.collabClusterSize();
+        Map<String, Integer> load = new LinkedHashMap<>();
+        for (PrinterJob member : active) load.put(member.playerName(), 0);
+        Map<BlockPos, String> result = new HashMap<>();
+        int index = 0;
+        while (index < targets.size()) {
+            int end = Math.min(targets.size(), index + clusterSize);
+            String chosen = null;
+            int bestLoad = Integer.MAX_VALUE;
+            for (PrinterJob member : active) {
+                int current = load.get(member.playerName());
+                if (chosen == null || current < bestLoad) {
+                    chosen = member.playerName();
+                    bestLoad = current;
+                }
+            }
+            for (int i = index; i < end; i++) {
+                result.put(targets.get(i), chosen);
+            }
+            load.put(chosen, bestLoad + (end - index));
+            index = end;
+        }
+        return result;
+    }
+
+    /** 目标周围其他活跃假人的密度惩罚，用于避免扎堆争抢同一角落。 */
+    public double spreadPenalty(PrinterJob self, BlockPos world) {
+        double penalty = 0.0;
+        Vec3 center = Vec3.atCenterOf(world);
+        for (PrinterJob member : members.values()) {
+            if (member == self || !member.isCollabAvailable()) continue;
+            ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(member.playerName());
+            if (player != null && player.level() == level && player.isAlive()) {
+                double distance = player.position().distanceTo(center);
+                if (distance < 6.0) penalty += Math.max(0.0, 6.0 - distance) * 2.0;
+            }
+            BlockPos active = member.activeWorldTarget();
+            if (active != null) {
+                double distance = Vec3.atCenterOf(active).distanceTo(center);
+                if (distance < 6.0) penalty += Math.max(0.0, 6.0 - distance) * 1.5;
+            }
+        }
+        return penalty;
+    }
+
+    /** 其他活跃假人当前格、面向下一格和正在处理的目标，作为寻路软障碍。 */
+    public Set<BlockPos> softObstacles(PrinterJob self) {
+        Set<BlockPos> result = new HashSet<>();
+        for (PrinterJob member : members.values()) {
+            if (member == self || !member.isCollabAvailable()) continue;
+            ServerPlayer player = level.getServer().getPlayerList().getPlayerByName(member.playerName());
+            if (player != null && player.level() == level && player.isAlive()) {
+                BlockPos feet = player.blockPosition();
+                result.add(feet);
+                result.add(feet.relative(player.getDirection()));
+            }
+            BlockPos active = member.activeWorldTarget();
+            if (active != null) result.add(active);
+        }
+        return result;
+    }
+
+    public Set<String> memberNames() {
+        return new LinkedHashSet<>(members.keySet());
+    }
+}

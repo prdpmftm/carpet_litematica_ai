@@ -470,5 +470,35 @@ def main():
     write_schematic(os.path.join(outdir, "test_fluid_order.litematic"), "test_fluid_order",
                     size16, palette16, indices16)
 
+    # 17) 多假人大型多层协作：9×5×9 的中空石墙建筑。
+    size17 = (9, 5, 9)
+    palette17 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping17 = {}
+    for x in range(9):
+        for z in range(9):
+            if x in (0, 8) or z in (0, 8):
+                for y in range(5):
+                    mapping17[(x, y, z)] = "stone"
+    indices17 = indices_from_map(size17, mapping17, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_collab.litematic"), "test_collab", size17, palette17, indices17)
+
+    # 18) 多假人脚手架争抢：三个需要高柱脚手架的目标，集中在 3×3 平面。
+    size18 = (3, 8, 3)
+    palette18 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping18 = {
+        (0, 7, 0): "stone",
+        (2, 7, 0): "stone",
+        (0, 7, 2): "stone",
+    }
+    indices18 = indices_from_map(size18, mapping18, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_collab_tower.litematic"), "test_collab_tower",
+                    size18, palette18, indices18)
+
 if __name__ == "__main__":
     main()

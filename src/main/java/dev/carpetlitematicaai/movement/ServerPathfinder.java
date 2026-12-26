@@ -36,11 +36,19 @@ public final class ServerPathfinder {
     private static final int SCAFFOLD_SUPPORT_COST = 80;
     /** 沿脚手架柱垂直上下：比绕路/新搭脚手架便宜，也明显低于危险跳落。 */
     private static final int SCAFFOLD_VERTICAL_COST = 4;
+    /** 其他活跃假人当前/预测位置作为软障碍的额外代价。 */
+    private static final int COLLAB_SOFT_OBSTACLE_COST = 28;
+    private static Set<BlockPos> softObstacles = Set.of();
     private static final Direction[] CARDINALS = {
             Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST
     };
 
     private ServerPathfinder() {}
+
+    /** 由任务在每次寻路前设置；服务端主线程同一时刻只处理一个任务 tick。 */
+    public static void setSoftObstacles(Set<BlockPos> positions) {
+        softObstacles = positions == null || positions.isEmpty() ? Set.of() : Set.copyOf(positions);
+    }
 
     /**
      * @return 包含起点与终点的路径；失败时返回空列表。路径中的节点是玩家“脚所在格”。
@@ -117,14 +125,23 @@ public final class ServerPathfinder {
         int dz = feet.getZ() - target.getZ();
         if (dx == 0 && dz == 0) return false;
         if (dx * dx + dz * dz > 9.0) return false;
-        int height = target.getY() - 1 - feet.getY();
+        int baseOffset = ScaffoldSupport.isFullSnowLayer(level.getBlockState(feet)) ? 1 : 0;
+        int height = target.getY() - 1 - (feet.getY() + baseOffset);
         if (height < 1 || height > maxHeight) return false;
         // 多检查目标上方一格，给起跳放最后一块脚手架留出头部空间；
         // 目标本身在相邻列，不会被这一列上的脚手架覆盖。
         for (int y = feet.getY(); y <= target.getY() + 1; y++) {
-            if (forbidden.test(new BlockPos(feet.getX(), y, feet.getZ()))) return false;
-            if (!level.isLoaded(new BlockPos(feet.getX(), y, feet.getZ()))) return false;
-            if (!level.getBlockState(new BlockPos(feet.getX(), y, feet.getZ())).isAir()) return false;
+            BlockPos columnPos = new BlockPos(feet.getX(), y, feet.getZ());
+            if (forbidden.test(columnPos)) return false;
+            if (!level.isLoaded(columnPos)) return false;
+            BlockState columnState = level.getBlockState(columnPos);
+            if (y == feet.getY()) {
+                // 基座格可以在薄雪/可清理的厚雪里；脚手架会替换或先清掉雪层。
+                if (!ScaffoldSupport.isReplaceableForScaffold(columnState)
+                        && !ScaffoldSupport.isFullSnowLayer(columnState)) return false;
+            } else if (!columnState.isAir()) {
+                return false;
+            }
         }
         return true;
     }
@@ -161,7 +178,9 @@ public final class ServerPathfinder {
             }
 
             for (Neighbor neighbor : neighbors(level, current.pos, minX, maxX, minY, maxY, minZ, maxZ)) {
-                int ng = current.g + neighbor.cost;
+                int stepCost = neighbor.cost;
+                if (softObstacles.contains(neighbor.pos)) stepCost += COLLAB_SOFT_OBSTACLE_COST;
+                int ng = current.g + stepCost;
                 if (ng >= gScore.getOrDefault(neighbor.pos, Integer.MAX_VALUE)) continue;
                 Integer closedG = closed.get(neighbor.pos);
                 if (closedG != null && closedG <= ng) continue;
@@ -359,8 +378,9 @@ public final class ServerPathfinder {
         return from.getX() == to.getX() && from.getZ() == to.getZ()
                 && to.getY() == from.getY() + 1
                 && level.isLoaded(to)
+                && level.getBlockState(to).is(Blocks.SCAFFOLDING)
                 && isStandable(level, to)
-                && (isScaffoldingStand(level, from) || isScaffoldingColumnNode(level, from));
+                && isStandable(level, from);
     }
 
     public static boolean isHazardBlock(BlockState state) {
@@ -371,13 +391,18 @@ public final class ServerPathfinder {
 
     public static boolean isStandable(ServerLevel level, BlockPos feet) {
         if (isScaffoldingColumnNode(level, feet)) return true;
-        if (!isBodySpace(level, feet) || !isBodySpace(level, feet.above())) return false;
+        if (!level.isLoaded(feet)) return false;
+        BlockState feetState = level.getBlockState(feet);
+        boolean snowAtFeet = ScaffoldSupport.isSnowLayer(feetState);
+        if (!snowAtFeet && !isBodySpace(level, feet)) return false;
+        if (!isBodySpace(level, feet.above())) return false;
         BlockPos belowPos = feet.below();
         if (!level.isLoaded(belowPos)) return false;
         BlockState support = level.getBlockState(belowPos);
         if (support.is(Blocks.MAGMA_BLOCK) || support.is(Blocks.CACTUS) || support.is(Blocks.SWEET_BERRY_BUSH)) {
             return false;
         }
+        if (ScaffoldSupport.isFullSnowSupport(support)) return true;
         if (support.isFaceSturdy(level, belowPos, Direction.UP)
                 || support.is(Blocks.SCAFFOLDING)) {
             return true;

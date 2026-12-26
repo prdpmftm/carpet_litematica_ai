@@ -1,6 +1,7 @@
 package dev.carpetlitematicaai;
 
 import dev.carpetlitematicaai.print.BuildOrder;
+import dev.carpetlitematicaai.collab.CollabMode;
 
 /**
  * 所有 Carpet 规则的统一读取入口。对间隔做 clamp，避免配置文件被手改成负数/超大值。
@@ -20,6 +21,23 @@ public final class PrinterSettings {
     public static boolean verifyEachLayer() { return PrinterRules.fakeplayerPrinterVerifyEachLayer; }
     public static boolean redstoneSafety() { return PrinterRules.fakeplayerPrinterRedstoneSafety; }
     public static boolean hopperSafeScaffold() { return PrinterRules.fakeplayerPrinterHopperSafeScaffold; }
+    public static boolean allowCollab() { return PrinterRules.fakeplayerPrinterAllowCollab; }
+
+    public static int collabLeaseTicks() {
+        return Math.max(10, Math.min(400, PrinterRules.fakeplayerPrinterCollabLeaseTicks));
+    }
+
+    public static int collabClusterSize() {
+        return Math.max(1, Math.min(16, PrinterRules.fakeplayerPrinterCollabClusterSize));
+    }
+
+    public static int collabMaxWaitTicks() {
+        return Math.max(10, Math.min(400, PrinterRules.fakeplayerPrinterCollabMaxWaitTicks));
+    }
+
+    public static CollabMode collabMode() {
+        return CollabMode.parse(PrinterRules.fakeplayerPrinterCollabMode);
+    }
 
     public static BuildOrder buildOrder() {
         return BuildOrder.parse(PrinterRules.fakeplayerPrinterBuildOrder);

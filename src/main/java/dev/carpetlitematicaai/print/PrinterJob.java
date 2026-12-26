@@ -6,6 +6,8 @@ import dev.carpetlitematicaai.PrinterSettings;
 import dev.carpetlitematicaai.analysis.FluidSimulator;
 import dev.carpetlitematicaai.analysis.FluidFlowCache;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
+import dev.carpetlitematicaai.collab.CollabTaskContext;
+import dev.carpetlitematicaai.collab.CollabMode;
 import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.FluidTargets;
@@ -80,7 +82,7 @@ public final class PrinterJob {
     private enum WaitKind { SOFT, HARD, DEFERRED_REACH }
     private record WaitInfo(WaitKind kind, String message, boolean skippable) {}
     private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq,
-                             double centerDistanceSq, int waterRank) {}
+                             double centerDistanceSq, int waterRank, int collabRank) {}
 
     private static final int MAX_TICKETS = 512;
     private static final int MAX_ACTIONS_PER_TARGET = 10;
@@ -111,7 +113,8 @@ public final class PrinterJob {
     private final int firstScopedLayer;
     private final int lastScopedLayer;
     private final BuildScheduler scheduler;
-    private final FluidFlowCache fluidCache = new FluidFlowCache();
+    private FluidFlowCache fluidCache;
+    private CollabTaskContext collab;
     private final int scopedPlacementTotal;
     private BuildOrder orderOverride;
 
@@ -175,9 +178,23 @@ public final class PrinterJob {
     private boolean hudVisible;
     private int hudTicker;
     private int terminalHudCount;
+    private long collabLastProgressAt;
+    private Vec3 collabLastPosition;
+    private int collabLastPlaced;
+    private int collabLastBroken;
+    private int collabLastScaffoldBlocks;
+    private boolean collabStalled;
+    private String collabWaitingFor = "";
+    private long collabWaitingSince;
+    private String collabYieldReason = "";
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip) {
+        this(playerName, schematic, redstone, level, anchor, regionClip, null);
+    }
+
+    public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
+                      ServerLevel level, BlockPos anchor, RegionClip regionClip, CollabTaskContext collab) {
         this.server = level.getServer();
         this.level = level;
         this.playerName = playerName;
@@ -185,6 +202,8 @@ public final class PrinterJob {
         this.redstone = redstone;
         this.anchor = anchor.immutable();
         this.regionClip = regionClip;
+        this.collab = collab;
+        this.fluidCache = collab != null ? collab.fluidCache() : new FluidFlowCache();
         LinkedHashSet<BlockPos> scoped = new LinkedHashSet<>();
         for (BlockTarget target : schematic.targets().values()) {
             if (regionClip == null || regionClip.contains(target.relativePos())) {
@@ -210,7 +229,11 @@ public final class PrinterJob {
         this.lastScopedLayer = maxLayer;
         this.currentLayer = this.firstScopedLayer;
         this.scheduler = new BuildScheduler(schematic, scoped);
-        this.scaffolds.setBlockChangeListener(fluidCache::markDirtyAround);
+        this.scaffolds.setBlockChangeListener(pos -> fluidCache.markDirtyAround(pos));
+        if (collab != null) {
+            this.currentLayer = Math.max(firstScopedLayer, Math.min(collab.sharedLayer(), lastScopedLayer));
+            this.scaffolds.setCollab(collab, playerName);
+        }
         this.verifyAfterTick = 5;
     }
 
@@ -223,6 +246,16 @@ public final class PrinterJob {
     public RedstoneAnalysis redstone() { return redstone; }
     public BlockPos anchor() { return anchor; }
     public RegionClip regionClip() { return regionClip; }
+    public Set<BlockPos> scopedTargets() { return Set.copyOf(scopedTargets); }
+    public int lastScopedLayer() { return lastScopedLayer; }
+    public FluidFlowCache fluidCache() { return fluidCache; }
+    public CollabTaskContext collab() { return collab; }
+    public BlockPos activeTarget() { return activeTarget; }
+    public BlockPos activeWorldTarget() {
+        if (activeTarget == null) return null;
+        BlockTarget target = schematic.targets().get(activeTarget);
+        return target == null ? null : schematic.toWorld(anchor, target);
+    }
     public int scopedTotal() { return scopedTotal; }
     public ServerLevel level() { return level; }
     public State state() { return state; }
@@ -238,6 +271,97 @@ public final class PrinterJob {
     /** 恢复的任务使用保存时的构建顺序；新任务跟随 Carpet 规则。 */
     public BuildOrder buildOrder() {
         return orderOverride == null ? PrinterSettings.buildOrder() : orderOverride;
+    }
+
+    public void setBuildOrderOverride(BuildOrder order) {
+        this.orderOverride = order;
+    }
+
+    public void attachCollab(CollabTaskContext context) {
+        if (context == null) return;
+        this.collab = context;
+        this.fluidCache = context.fluidCache();
+        this.scaffolds.setCollab(context, playerName);
+        this.scaffolds.setBlockChangeListener(pos -> fluidCache.markDirtyAround(pos));
+        if (!finalizing && buildOrder().usesLayers() && currentLayer < context.sharedLayer()) {
+            currentLayer = Math.min(context.sharedLayer(), lastScopedLayer);
+            layerVerifyFailures = 0;
+            verifyAfterTick = tickCount;
+            softPending.clear();
+            fluidLayerNote = "";
+        }
+        collabLastProgressAt = level.getGameTime();
+        collabLastPosition = null;
+        if (activeTarget != null) {
+            context.tryClaimTarget(this, activeTarget);
+        }
+        collabStalled = false;
+        collabWaitingFor = "";
+        collabYieldReason = "";
+    }
+
+    public void leaveCollab() {
+        CollabTaskContext context = this.collab;
+        this.collab = null;
+        if (context != null) context.removeMember(this);
+    }
+
+    public boolean isCollabAvailable() {
+        if (state != State.RUNNING || finalizing || collabStalled || restockItem != null
+                || !playerIssue.isBlank()) return false;
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        return player != null && player.isAlive();
+    }
+
+    /** 供协作层屏障使用的跨层/暂时等待集合；权限、占用其他假人的等待必须继续阻塞屏障。 */
+    public Set<BlockPos> collabBarrierSkips() {
+        Set<BlockPos> result = new LinkedHashSet<>();
+        for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
+            WaitInfo info = entry.getValue();
+            if (info.kind() != WaitKind.SOFT) continue;
+            String message = info.message();
+            if (message.contains("权限") || message.contains("其他玩家")
+                    || message.contains("其他假人") || message.contains("协作")) continue;
+            result.add(entry.getKey());
+        }
+        return result;
+    }
+
+    /** 同时请求多个目标时的确定性排序：脚手架移动 > 关键放置 > 更多租约 > UUID。 */
+    public long collabPriority() {
+        long score = 0;
+        if (navigator != null && (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
+                || navigator.isScaffoldingExitRequired())) score += 1_000_000L;
+        if (activeTarget != null) {
+            score += 100_000L;
+            BlockPos world = activeWorldTarget();
+            if (world != null && navigator != null && navigator.withinInteractReach(world)) score += 50_000L;
+        }
+        if (scaffolds.isBuilding() || scaffolds.isReady()) score += 20_000L;
+        if (collab != null) score += collab.targetLeaseCount(this) * 100L;
+        return score;
+    }
+
+    public String collabTieKey() {
+        ServerPlayer player = server.getPlayerList().getPlayerByName(playerName);
+        return player == null ? playerName : player.getUUID().toString();
+    }
+
+    public String collabStateName() {
+        if (collab == null) return "SOLO";
+        if (state == State.PAUSED) return "PAUSED";
+        if (state != State.RUNNING) return state == State.DONE || state == State.DONE_WITH_WARNINGS ? "DONE" : "STALLED";
+        if (!playerIssue.isBlank()) return "STALLED";
+        if (collabStalled) return "STALLED";
+        if (restockItem != null) return "RESTOCKING";
+        if (activeTarget != null) {
+            BlockPos world = activeWorldTarget();
+            if (scaffolds.isBuilding() || (world != null && navigator != null
+                    && navigator.withinInteractReach(world))) return "BUILDING";
+            return "MOVING";
+        }
+        if (!collabYieldReason.isBlank()) return "YIELDING";
+        return "WAITING";
     }
 
     public List<PersistedWait> persistedWaits() {
@@ -386,6 +510,7 @@ public final class PrinterJob {
         if (state != State.RUNNING) return false;
         state = State.PAUSED;
         stopNavigation();
+        if (collab != null) collab.releaseAllTargets(this);
         return true;
     }
 
@@ -409,6 +534,7 @@ public final class PrinterJob {
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
+        leaveCollab();
         state = State.BLOCKED;
         terminalReason = "已停止";
     }
@@ -417,6 +543,7 @@ public final class PrinterJob {
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
+        leaveCollab();
     }
 
     /** 强制清理无法等到 tick 里逐格拆除的脚手架。正常流程会优先使用安全逐格拆除。 */
@@ -463,6 +590,8 @@ public final class PrinterJob {
             navigator = new ServerNavigator(fake);
             navigatorPlayer = fake;
         }
+        ServerPathfinder.setSoftObstacles(collab == null ? Set.of() : collab.softObstacles(this));
+        tickCollab(fake);
 
         if (activeTarget == null && scaffolds.isTearingDown()) {
             scaffolds.tick(level, player, navigator);
@@ -492,7 +621,81 @@ public final class PrinterJob {
     // 选择下一个目标
     // ------------------------------------------------------------------
 
+    private void tickCollab(ServerPlayer player) {
+        if (collab == null) return;
+        long now = level.getGameTime();
+        if (!finalizing && buildOrder().usesLayers() && currentLayer < collab.sharedLayer()) {
+            currentLayer = Math.min(collab.sharedLayer(), lastScopedLayer);
+            layerVerifyFailures = 0;
+            verifyAfterTick = tickCount;
+            softPending.clear();
+            fluidLayerNote = "";
+        }
+        if (activeTarget != null) {
+            if (!collab.refreshTarget(this, activeTarget)) {
+                yieldActiveForCollab("协作租约已失效", true);
+                return;
+            }
+        }
+        if (collabLastProgressAt <= 0) collabLastProgressAt = now;
+        Vec3 position = new Vec3(player.getX(), player.getY(), player.getZ());
+        int scaffoldBlocks = scaffolds.blocksBuilt();
+        boolean moved = collabLastPosition == null || position.distanceToSqr(collabLastPosition) > 0.0025;
+        boolean progress = moved || placedCount != collabLastPlaced || brokenCount != collabLastBroken
+                || scaffoldBlocks != collabLastScaffoldBlocks;
+        if (progress) {
+            collabLastProgressAt = now;
+            collabStalled = false;
+        }
+        collabLastPosition = position;
+        collabLastPlaced = placedCount;
+        collabLastBroken = brokenCount;
+        collabLastScaffoldBlocks = scaffoldBlocks;
+        if (activeTarget != null && now - collabLastProgressAt > PrinterSettings.collabLeaseTicks()) {
+            yieldActiveForCollab("长时间无进展，让出租约", true);
+        }
+        if (navigator != null && navigator.isScaffoldingAscending()) {
+            collab.updateScaffoldMovement(this, navigator.scaffoldColumnX(), navigator.scaffoldColumnZ(),
+                    dev.carpetlitematicaai.collab.ScaffoldReservationManager.Direction.CLIMBING);
+        } else if (navigator != null && navigator.isScaffoldingDescending()) {
+            collab.updateScaffoldMovement(this, navigator.scaffoldColumnX(), navigator.scaffoldColumnZ(),
+                    dev.carpetlitematicaai.collab.ScaffoldReservationManager.Direction.DESCENDING);
+        } else {
+            collab.updateScaffoldMovement(this, 0, 0,
+                    dev.carpetlitematicaai.collab.ScaffoldReservationManager.Direction.IDLE);
+        }
+        collab.refreshScaffolds(this);
+    }
+
+    private void yieldActiveForCollab(String reason, boolean stalled) {
+        if (activeTarget == null || collab == null) return;
+        BlockPos rel = activeTarget;
+        BlockTarget target = schematic.targets().get(rel);
+        if (target != null) {
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (level.isLoaded(world) && isTargetSatisfied(target, world, level.getBlockState(world))) {
+                finishActive(rel);
+                return;
+            }
+        }
+        collab.releaseTarget(this, rel);
+        activeTarget = null;
+        stopNavigation();
+        collabYieldReason = reason;
+        collabStalled = stalled;
+        collabWaitingFor = "";
+        collabWaitingSince = 0;
+        int retry = Math.max(20, PrinterSettings.collabMaxWaitTicks());
+        retryAfter.put(rel, tickCount + retry);
+        setWait(rel, WaitKind.SOFT, "协作让出：" + reason);
+        CarpetLitematicaAiMod.LOGGER.info("假人 {} 协作让出目标 {}：{}", playerName, rel.toShortString(), reason);
+    }
+
     private boolean selectAndStart(ServerPlayer player) {
+        if (collab != null) {
+            collabWaitingFor = "";
+            collabWaitingSince = 0;
+        }
         BuildOrder order = buildOrder();
         boolean reusingScaffold = scaffolds.hasPlan() && scaffolds.isReady() && activeTarget == null;
 
@@ -582,6 +785,18 @@ public final class PrinterJob {
                 clearWait(rel);
                 softPending.add(rel);
                 continue;
+            }
+
+            if (collab != null) {
+                String leaseOwner = collab.targetOwner(rel);
+                if (leaseOwner != null && !leaseOwner.equals(playerName)) {
+                    setWait(rel, WaitKind.SOFT, "等待其他假人释放协作目标格");
+                    if (collabWaitingFor.isBlank() || !collabWaitingFor.equals(leaseOwner)) {
+                        collabWaitingFor = leaseOwner;
+                        collabWaitingSince = tickCount;
+                    }
+                    continue;
+                }
             }
 
             if (blockingIssues.containsKey(rel)) {
@@ -711,6 +926,12 @@ public final class PrinterJob {
             int waterRank = waterOperation ? 1 : 0;
             int priority = observer ? 3 : ((target.fluidSource() || waterOperation || curveWaiting) ? 2 : 1);
             double distance = player.getEyePosition().distanceToSqr(Vec3.atCenterOf(world));
+            if (collab != null) distance += collab.spreadPenalty(this, world);
+            int collabRank = 0;
+            if (collab != null && PrinterSettings.collabMode() == CollabMode.SECTOR) {
+                String preferred = collab.preferredOwner(rel);
+                if (preferred != null && !preferred.equals(playerName)) collabRank = 1;
+            }
             double centerDistanceSq = 0.0;
             if (order.usesLayers() && schematic.sizeX() > 6 && schematic.sizeZ() > 6) {
                 double cx = (schematic.sizeX() - 1) / 2.0;
@@ -719,7 +940,7 @@ public final class PrinterJob {
                 double cdz = target.z() - cz;
                 centerDistanceSq = cdx * cdx + cdz * cdz;
             }
-            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq, waterRank));
+            candidates.add(new Candidate(rel, priority, overhead, distance, centerDistanceSq, waterRank, collabRank));
         }
 
         if (candidates.isEmpty()) {
@@ -749,6 +970,7 @@ public final class PrinterJob {
                     .thenComparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
+                    .thenComparingInt(Candidate::collabRank)
                     .thenComparingInt(c -> scheduler.bfsRank(c.rel()))
                     .thenComparingDouble(Candidate::distanceSq);
         } else if (order == BuildOrder.LAYER_ASC) {
@@ -756,18 +978,42 @@ public final class PrinterJob {
             orderComparator = Comparator.comparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
+                    .thenComparingInt(Candidate::collabRank)
                     .thenComparingDouble(Candidate::centerDistanceSq)
                     .thenComparingDouble(Candidate::distanceSq);
         } else {
             orderComparator = Comparator.comparingInt(Candidate::priority)
                     .thenComparing(Candidate::overhead)
                     .thenComparingInt(Candidate::waterRank)
+                    .thenComparingInt(Candidate::collabRank)
                     .thenComparingDouble(Candidate::distanceSq);
         }
         candidates.sort(orderComparator);
-        Candidate best = candidates.get(0);
+        Candidate best = null;
+        for (Candidate candidate : candidates) {
+            if (collab == null || collab.tryClaimTarget(this, candidate.rel())) {
+                best = candidate;
+                break;
+            }
+            String owner = collab.targetOwner(candidate.rel());
+            if (owner != null) {
+                collabWaitingFor = owner;
+                if (collabWaitingSince <= 0) collabWaitingSince = tickCount;
+            }
+            setWait(candidate.rel(), WaitKind.SOFT, "等待其他假人释放协作目标格");
+        }
+        if (best == null) return false;
         activeTarget = best.rel;
         activeSinceTick = tickCount;
+        collabLastProgressAt = level.getGameTime();
+        collabLastPosition = new Vec3(player.getX(), player.getY(), player.getZ());
+        collabLastPlaced = placedCount;
+        collabLastBroken = brokenCount;
+        collabLastScaffoldBlocks = scaffolds.blocksBuilt();
+        collabStalled = false;
+        collabWaitingFor = "";
+        collabWaitingSince = 0;
+        collabYieldReason = "";
         finalIdleTicks = 0;
         globalIdleTicks = 0;
         clearWait(best.rel);
@@ -802,7 +1048,8 @@ public final class PrinterJob {
      */
     private boolean canInteractNow(BlockPos world) {
         if (navigator == null) return false;
-        if (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired()) return false;
+        if (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
+                || navigator.isScaffoldingExitRequired()) return false;
         return navigator.withinInteractReach(world);
     }
 
@@ -816,7 +1063,8 @@ public final class PrinterJob {
 
     private void requestScaffoldTeardown() {
         if (navigator != null
-                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingExitRequired())) return;
+                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
+                || navigator.isScaffoldingExitRequired())) return;
         scaffolds.requestTeardown();
     }
 
@@ -974,8 +1222,13 @@ public final class PrinterJob {
 
     private void tickActive(ServerPlayer player) {
         BlockPos rel = activeTarget;
+        if (collab != null && !collab.ownsTarget(this, rel)) {
+            yieldActiveForCollab("协作租约已被接管", true);
+            return;
+        }
         BlockTarget target = schematic.targets().get(rel);
         if (target == null) {
+            if (collab != null) collab.releaseTarget(this, rel);
             activeTarget = null;
             return;
         }
@@ -1122,6 +1375,7 @@ public final class PrinterJob {
         if (!canInteractNow(world)) {
             if (scaffolds.isReady()
                     && !navigator.isScaffoldingDescending()
+                    && !navigator.isScaffoldingAscending()
                     && !navigator.isScaffoldingExitRequired()) {
                 // 在临时脚手架上够不到目标：先安全回收脚手架并延后该目标，避免在塔顶盲目移动
                 deferReach(rel, player, "当前脚手架位置够不到目标，先安全回收绕行");
@@ -1258,6 +1512,7 @@ public final class PrinterJob {
     }
 
     private void finishActive(BlockPos rel) {
+        if (collab != null) collab.releaseTarget(this, rel);
         clearWait(rel);
         blockingIssues.remove(rel);
         blockingRetryAfter.remove(rel);
@@ -1291,6 +1546,7 @@ public final class PrinterJob {
     }
 
     private void clearActive(BlockPos rel, WaitKind kind, String message) {
+        if (collab != null) collab.releaseTarget(this, rel);
         activeTarget = null;
         stopNavigation();
         setWait(rel, kind, message);
@@ -1620,6 +1876,7 @@ public final class PrinterJob {
     private void startRestock(Item item) {
         if (!PrinterSettings.allowRestock() || !SupplyPointManager.hasPoints(playerName) || item == null) return;
         if (tickCount < restockRetryAfter) return;
+        if (collab != null) collab.releaseAllTargets(this);
         restockItem = item;
         restockSupply = null;
         restockNotice = "";
@@ -1947,6 +2204,12 @@ public final class PrinterJob {
     }
 
     private void advanceLayer() {
+        if (collab != null && buildOrder().usesLayers()) {
+            if (!collab.tryAdvanceLayer(this, currentLayer)) {
+                verifyAfterTick = tickCount + 10;
+                return;
+            }
+        }
         scaffoldRetainedForNextLayer = false;
         fluidLayerNote = "";
         if (currentLayer >= lastScopedLayer) {
@@ -2028,6 +2291,7 @@ public final class PrinterJob {
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
+        leaveCollab();
         state = finalState;
         terminalReason = reason;
         activeTarget = null;
@@ -2040,6 +2304,7 @@ public final class PrinterJob {
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
+        leaveCollab();
         state = State.BLOCKED;
         terminalReason = reason;
     }
@@ -2165,6 +2430,13 @@ public final class PrinterJob {
                 + (order.usesLayers()
                 ? "（逐层校验" + (PrinterSettings.verifyEachLayer() ? "开启" : "关闭") + "）"
                 : "（全局顺序，最终全量校验）"));
+        if (collab != null) {
+            lines.add("协作：" + collabStateName()
+                    + "，目标租约 " + collab.targetLeaseCount(this)
+                    + "，脚手架租约 " + collab.scaffoldLeaseCount(this)
+                    + "，waitingFor " + (collabWaitingFor.isBlank() ? "无" : collabWaitingFor));
+            lines.add("脚手架占用：" + collab.scaffoldSummary(this));
+        }
         if (state == State.RUNNING || state == State.PAUSED) {
             String layerText;
             if (finalizing) {
