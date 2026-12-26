@@ -176,7 +176,9 @@ public final class FluidSimulator {
             spill[0]++;
             if (currentFragile) {
                 fragiles[0]++;
-                hazards.putIfAbsent(pos, "会冲毁计划外的易碎方块 " + ItemResolver.blockId(current.getBlock()));
+                hazards.putIfAbsent(pos, "会冲毁计划外的易碎/红石方块 " + ItemResolver.blockId(current.getBlock()));
+            } else {
+                hazards.putIfAbsent(pos, "流体会溢出到非水域格 " + pos.toShortString());
             }
             return true;
         }
@@ -230,7 +232,7 @@ public final class FluidSimulator {
         if (!isWater && state.is(BlockTags.RAILS)) return true;
         String id = ItemResolver.blockId(state.getBlock());
         if (id.startsWith("minecraft:potted_") || id.equals("minecraft:flower_pot")) return true;
-        if (id.endsWith("_button")) return true;
+        if (id.endsWith("_button") || id.endsWith("_carpet") || id.endsWith("_head") || id.endsWith("_skull")) return true;
         if (!isWater && id.endsWith("_pressure_plate")) return true;
         if (id.contains("torch")) return true;
         if (!isWater && (id.endsWith("_rail") || id.equals("minecraft:rail"))) return true;
@@ -240,6 +242,10 @@ public final class FluidSimulator {
                  "minecraft:fire", "minecraft:soul_fire", "minecraft:sugar_cane",
                  "minecraft:bamboo_sapling", "minecraft:nether_wart", "minecraft:cocoa",
                  "minecraft:sweet_berry_bush", "minecraft:lily_pad",
+                 "minecraft:snow", "minecraft:cobweb", "minecraft:vine",
+                 "minecraft:glow_lichen", "minecraft:sculk_vein",
+                 "minecraft:short_grass", "minecraft:tall_grass", "minecraft:fern",
+                 "minecraft:large_fern", "minecraft:dead_bush",
                  "minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots",
                  "minecraft:pumpkin_stem", "minecraft:melon_stem", "minecraft:attached_pumpkin_stem",
                  "minecraft:attached_melon_stem", "minecraft:torchflower_crop", "minecraft:pitcher_crop",

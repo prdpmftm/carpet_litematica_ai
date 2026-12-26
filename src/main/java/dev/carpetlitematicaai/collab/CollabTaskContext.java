@@ -242,9 +242,20 @@ public final class CollabTaskContext {
     public boolean tryAdvanceLayer(PrinterJob requester, int layer) {
         if (layer < sharedLayer) return true;
         if (layer > sharedLayer) return false;
+        // 只要还有活跃且未卡死的队友正在处理本层目标，不允许提前跨层
+        for (PrinterJob member : members.values()) {
+            if (member == requester || !member.isCollabAvailable()) continue;
+            BlockPos active = member.activeTarget();
+            if (active != null && active.getY() <= layer) {
+                lastBarrierHard = 1;
+                return false;
+            }
+        }
         Set<BlockPos> skip = new HashSet<>();
         for (PrinterJob member : members.values()) {
-            if (member.isCollabAvailable()) skip.addAll(member.collabBarrierSkips());
+            if (member.isCollabAvailable() || member == requester) {
+                skip.addAll(member.collabBarrierSkips(layer));
+            }
         }
         List<Mismatch> mismatches = LayerVerifier.verifyLayer(level, schematic, anchor, layer, skip, skip,
                 target -> scopedTargets.contains(target.relativePos()));

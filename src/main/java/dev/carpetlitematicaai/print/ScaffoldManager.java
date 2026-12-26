@@ -912,7 +912,7 @@ public final class ScaffoldManager {
                 if (navigator != null) navigator.stop();
                 failedThisTower = true;
                 error = "拆除脚手架时等待落地超时";
-                finishTeardown();
+                forceCleanup(level, player);
             }
             return;
         }

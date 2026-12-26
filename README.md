@@ -3,12 +3,12 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.15--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.16--beta-orange?style=flat-square)
 
 **让 Carpet 假人看懂 `.litematic` 投影，在服务端自动寻路、搭脚手架、补货并协作施工。**
 
 > - **服务端必需，客户端可选**：逻辑全部运行在服务端，不依赖 Litematica 或 Baritone 运行时代码；客户端装同版本 jar 可获得仿 Litematica 快捷控制面板（无额外网络包，兼容专用服与其它 Carpet 附加包）。
-> - **当前版本：`0.0.15-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+> - **当前版本：`0.0.16-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ---
 
@@ -36,7 +36,7 @@
 
 ## 🚀 快速上手
 
-1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.15-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板则同步放入客户端 `mods/`）。
+1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.16-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板则同步放入客户端 `mods/`）。
 2. **放好投影**：直接把 `.litematic` 放在 `schematics/` 目录即可（与 Litematica 共用）。
 3. **启动打印**：
    - **快捷面板**：输入 `/fpui`（或在按键绑定中为 `Litematica AI 打印` 设置快捷键），选择投影与假人后点击 **生成假人 → 加载 → 脚下启动**。
