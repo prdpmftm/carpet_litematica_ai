@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.2-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.2-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.4-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.4-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。

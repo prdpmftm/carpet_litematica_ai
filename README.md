@@ -3,7 +3,7 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.3--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.4--beta-orange?style=flat-square)
 
 **让 Carpet 假人看懂 Litematica 投影，从底层开始自动施工。**
 
@@ -11,7 +11,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 > 这不是 Baritone 的整包移植。它只重写了与“投影打印”相关的服务端逻辑，不依赖 Litematica 或 Baritone 的运行时代码，**客户端无需安装**。
 
-> **当前版本：`0.0.3-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **当前版本：`0.0.4-beta`（测试版）**。建议先在测试存档中使用，并做好备份。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -66,7 +66,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 1. 安装模组
 
-从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.3-beta.jar`，放进服务端的 `mods/`，并确认已安装：
+从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载 `carpet_litematica_ai-0.0.4-beta.jar`，放进服务端的 `mods/`，并确认已安装：
 
 - Fabric API
 - Carpet（1.21.11 对应版本）
@@ -84,6 +84,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 ```
 .../schematics/machine/big.litematic
 ```
+
+文件名可以包含空格、中文、连字符、括号等字符。`/fakeplayerprint load` 的 `<file>` 是最后一个参数，直接输入完整文件名即可，不需要加引号；路径分隔符可用 `/` 或 `\`，末尾省略 `.litematic` 时会自动补全。
 
 ### 3. 生成假人并放到工地附近
 
@@ -106,6 +108,16 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 - 投影中每个目标的世界坐标 = 起始坐标 + 投影局部坐标；Y 从最小层开始逐层向上。
 - 执行命令需要权限等级 2（`COMMANDS_GAMEMASTER`）。
 - 创造模式不需要材料；生存模式需要材料在假人背包，或设置补给点。
+
+带空格、中文和子目录的文件名示例：
+
+```mcfunction
+/fakeplayerprint load my house.litematic
+/fakeplayerprint load "生电 机器-v1.litematic"
+/fakeplayerprint load sub/my build.litematic
+```
+
+即使手动输入了成对的双引号或单引号，模组也会自动去掉首尾引号再查找文件。
 
 ### 5. 用选区定位或只打印子区域（可选）
 
@@ -163,7 +175,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 | 指令 | 作用 |
 |---|---|
-| `/fakeplayerprint load <file>` | 读取服务端 `schematics/` 目录下的 `.litematic`，解析方块、方块状态和红石拓扑 |
+| `/fakeplayerprint load <file>` | 读取服务端 `schematics/` 目录下的 `.litematic`；支持空格、中文、子目录，手写引号可选 |
 | `/fakeplayerprint pos1 [x y z]` | 设置选区第一个角点；不写坐标取玩家当前位置 |
 | `/fakeplayerprint pos2 [x y z]` | 设置选区第二个角点；不写坐标取玩家当前位置 |
 | `/fakeplayerprint region info` | 显示选区范围、尺寸、体积、模式、原点、与投影尺寸是否匹配、选区内目标数量 |
@@ -183,7 +195,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 补充说明：
 
-- **load**：一次只保留一个已加载投影，再次 `load` 会替换；文件名不能越出 `schematics/` 目录。
+- **load**：一次只保留一个已加载投影，再次 `load` 会替换；会自动去除首尾空白、成对引号，把 `\` 规范为 `/`，并在缺少 `.litematic` 后缀时补全。文件不存在时会显示实际尝试读取的规范化路径；名字不能越出 `schematics/` 目录。
 - **start**：会释放该假人当前的 Carpet 动作；同一个假人已有运行中/暂停中的任务时会拒绝启动；任务绑定启动时的维度。不写坐标时必须有完整选区；显式坐标在 ALIGN 模式下仍按完整投影打印，在 SUBSET 模式下作为投影原点并应用选区裁剪。
 - **supply**：每次只从这一个补给点取料，不会搜索附近其它箱子，也不会读取背包中潜影盒的内容；潜影盒需要放置成方块。任务未启动时设置会暂存，`start` 后生效。
 - **verify**：不填 `layerY` 时，LAYER_ASC 运行中校验当前层、最终阶段校验全部层；NEAREST_FIRST / CLUSTER_BFS 无层概念，直接校验全部选区目标。填了数字会优先按世界 Y 解释，越界时才按层索引解释。
@@ -314,7 +326,7 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 ### 当前进度
 
-这是 `0.0.3-beta` 测试版本，基于 `0.0.2-beta` 重点修复了假人被头上方块挡住后原地顶头卡死停止打印的问题，并补全了头部净空校验、替代站位让位与 `DEFERRED_REACH` 临时延后回填机制。`0.0.2-beta` 已在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：新规则与指令注册、选区对齐/子区域打印、三种构建顺序完成 `test_small`（11/11），以及高空脚手架连续服务 10 个目标并在完成后安全清理。`0.0.3-beta` 的头顶阻挡修复及完整回归建议先在测试存档中验证。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+这是 `0.0.4-beta` 测试版本，基于 `0.0.3-beta` 修复了 `/fakeplayerprint load` 无法直接加载带空格、中文或子目录投影文件名的问题。`0.0.4-beta` 已在无头开发服实测通过：带空格/中文/引号/子目录/反斜杠文件名、省略 `.litematic` 后缀、缺失文件错误提示和 `../` 越界拒绝。`0.0.3-beta` 已重点修复假人被头上方块挡住后原地顶头卡死停止打印的问题，并补全头部净空校验、替代站位让位与 `DEFERRED_REACH` 临时延后回填机制。`0.0.2-beta` 已在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：新规则与指令注册、选区对齐/子区域打印、三种构建顺序完成 `test_small`（11/11），以及高空脚手架连续服务 10 个目标并在完成后安全清理。`0.0.3-beta` 的头顶阻挡修复及完整回归建议先在测试存档中验证。详细记录和验证步骤见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ### 已知限制
 
@@ -366,8 +378,8 @@ Carpet Litematica AI 是面向 **Minecraft 1.21.11（Fabric）** 的 Carpet 附�
 
 发布产物：
 
-- `build/libs/carpet_litematica_ai-0.0.3-beta.jar`
-- `build/libs/carpet_litematica_ai-0.0.3-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.4-beta.jar`
+- `build/libs/carpet_litematica_ai-0.0.4-beta-sources.jar`
 
 `libs/carpet.jar` 只用于编译和开发服，不会打进模组 jar。项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment `1.21.11:2025.12.20`。
 

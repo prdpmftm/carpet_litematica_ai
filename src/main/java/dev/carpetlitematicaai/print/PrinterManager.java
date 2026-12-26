@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -100,17 +101,29 @@ public final class PrinterManager {
 
     public static Path resolveSchematic(String fileName) throws IOException {
         if (schematicsDir == null) throw new IOException("服务器尚未启动");
-        String name = fileName.trim();
+        String name = fileName == null ? "" : fileName.trim();
         if (name.isEmpty()) throw new IOException("文件名不能为空");
-        if (!name.endsWith(".litematic")) name += ".litematic";
-        if (name.contains("\\") || name.startsWith("/") || name.contains(":")) {
-            throw new IOException("文件名不能包含绝对路径或盘符；请把投影放到 " + schematicsDir);
+        if (name.length() >= 2) {
+            char first = name.charAt(0);
+            char last = name.charAt(name.length() - 1);
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                name = name.substring(1, name.length() - 1).trim();
+            }
         }
-        Path candidate = schematicsDir.resolve(name).normalize();
-        if (!candidate.startsWith(schematicsDir)) {
+        name = name.replace('\\', '/');
+        if (name.isEmpty()) throw new IOException("文件名不能为空");
+        if (name.startsWith("/") || name.contains(":")) {
+            throw new IOException("文件名不能是绝对路径或包含盘符；请把投影放到 " + schematicsDir);
+        }
+        if (!name.toLowerCase(Locale.ROOT).endsWith(".litematic")) {
+            name += ".litematic";
+        }
+        Path base = schematicsDir.toAbsolutePath().normalize();
+        Path absoluteCandidate = base.resolve(name).normalize();
+        if (!absoluteCandidate.startsWith(base)) {
             throw new IOException("不允许访问投影目录之外的路径");
         }
-        return candidate;
+        return schematicsDir.resolve(name).normalize();
     }
 
     public static List<String> listSchematics() {
@@ -130,7 +143,9 @@ public final class PrinterManager {
         if (schematicsDir == null) startServer(s);
         Path path = resolveSchematic(fileName);
         if (!Files.isRegularFile(path)) {
-            throw new IOException("找不到投影文件：" + path + "（请把 .litematic 放到 " + schematicsDir + "）");
+            String attempted = path.toString().replace('\\', '/');
+            throw new IOException("找不到投影文件：'" + attempted + "'（已按规范化文件名查找；请把 .litematic 放到 "
+                    + schematicsDir + "）");
         }
         LitematicSchematic schematic = LitematicParser.load(path);
         RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);

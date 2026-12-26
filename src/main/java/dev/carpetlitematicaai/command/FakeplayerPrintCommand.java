@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -46,7 +47,17 @@ public final class FakeplayerPrintCommand {
         if (names.isEmpty()) {
             return Suggestions.empty();
         }
-        return SharedSuggestionProvider.suggest(names, builder);
+        String prefix = builder.getRemaining();
+        if (prefix.startsWith("\"") || prefix.startsWith("'")) {
+            prefix = prefix.substring(1);
+        }
+        prefix = prefix.toLowerCase(Locale.ROOT);
+        for (String name : names) {
+            if (name.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                builder.suggest(name);
+            }
+        }
+        return builder.buildFuture();
     };
 
     private static final SuggestionProvider<CommandSourceStack> FAKE_PLAYERS = (ctx, builder) -> {
@@ -70,7 +81,7 @@ public final class FakeplayerPrintCommand {
                                 net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER));
 
         root.then(Commands.literal("load")
-                .then(Commands.argument("file", StringArgumentType.string())
+                .then(Commands.argument("file", StringArgumentType.greedyString())
                         .suggests(FILES)
                         .executes(FakeplayerPrintCommand::load)));
 

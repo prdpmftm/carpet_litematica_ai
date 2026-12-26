@@ -1,5 +1,27 @@
 # 更新日志
 
+## 0.0.4-beta
+
+### 修复
+
+- 修复 `/fakeplayerprint load` 无法直接加载包含空格、中文、连字符、括号或子目录的投影文件名的问题。
+  - `load` 的 `<file>` 参数改为 Brigadier `greedyString()`，空格不会被当作多余参数截断。
+  - 文件名解析会先去除首尾空白，剥离成对的首尾双引号或单引号，再把 `\` 统一替换为 `/`，并在缺少 `.litematic` 后缀时自动补全。
+  - 保留 `Path.normalize()` 与投影根目录边界校验，阻止 `../` 越界读取。
+  - 文件不存在时，错误信息会显示实际尝试读取的规范化路径。
+- 投影文件名 Tab 补全改为返回完整的相对路径（统一 `/`），并按输入前缀做不区分大小写过滤。
+
+### 变更
+
+- 版本号更新为 `0.0.4-beta`。
+- 修复 `CarpetLitematicaAiExtension.version()` 仍返回旧版本号的问题。
+- 同步更新 `README.md` 中的 `load` 文件名说明与示例。
+
+### 验证
+
+- 在无头开发服（Minecraft 1.21.11 / Fabric Loader 0.18.2 / Fabric API 0.140.0 / Carpet 1.4.194）实测通过：`my house.litematic`、`生电 机器-v1`（省略 `.litematic` 后缀）、`"Quoted (test).litematic"`（带引号）、`sub\my build.litematic`（反斜杠）、`sub/my build`（子目录 + 省略后缀）均能正确加载。
+- 不存在的 `missing file` 会显示实际尝试读取的规范化路径；`../outside.litematic` 被目录边界校验拒绝。
+
 ## 0.0.3-beta
 
 ### 修复
