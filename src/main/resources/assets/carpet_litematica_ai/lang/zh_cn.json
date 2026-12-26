@@ -1,4 +1,6 @@
 {
+  "key.category.carpet_litematica_ai.main": "Litematica AI 打印",
+  "key.carpet_litematica_ai.open_panel": "打开假人打印快捷面板",
   "carpet_litematica_ai.category.litematica_ai": "Litematica AI 打印",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.name": "假人投影打印总开关",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.desc": "开启后 Carpet 假人的 Litematica 打印任务才会运行。",
@@ -39,7 +41,5 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "打印顺序",
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC：从下往上逐层；NEAREST_FIRST：最近目标优先；CLUSTER_BFS：按连通簇推进。",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "放置间隔 tick",
-  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "每次放置/破坏之间的 tick 数（0-100）。",
-  "key.category.carpet_litematica_ai.main": "Litematica AI 打印",
-  "key.carpet_litematica_ai.open_panel": "打开快捷操作面板"
+  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "每次放置/破坏之间的 tick 数（0-100）。"
 }

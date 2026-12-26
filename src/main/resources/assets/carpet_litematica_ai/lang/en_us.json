@@ -1,4 +1,6 @@
 {
+  "key.category.carpet_litematica_ai.main": "Litematica AI Printing",
+  "key.carpet_litematica_ai.open_panel": "Open Fake-player Printer Quick Panel",
   "carpet_litematica_ai.category.litematica_ai": "Litematica AI",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.name": "Fake Player Litematica Printer",
   "carpet_litematica_ai.rule.fakeplayerPrinterEnabled.desc": "Master switch for Carpet fake-player Litematica printing.",
@@ -39,7 +41,5 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "Printer Build Order",
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC: bottom-up layers; NEAREST_FIRST: nearest target first; CLUSTER_BFS: connected clusters with BFS order.",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "Printer Place Delay",
-  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "Ticks between place/break actions (0-100).",
-  "key.category.carpet_litematica_ai.main": "Litematica AI",
-  "key.carpet_litematica_ai.open_panel": "Open Quick Control Panel"
+  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "Ticks between place/break actions (0-100)."
 }
