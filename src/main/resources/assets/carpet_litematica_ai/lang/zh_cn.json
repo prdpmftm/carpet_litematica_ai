@@ -41,5 +41,13 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.name": "打印顺序",
   "carpet_litematica_ai.rule.fakeplayerPrinterBuildOrder.desc": "LAYER_ASC：从下往上逐层；NEAREST_FIRST：最近目标优先；CLUSTER_BFS：按连通簇推进。",
   "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.name": "放置间隔 tick",
-  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "每次放置/破坏之间的 tick 数（0-100）。"
+  "carpet_litematica_ai.rule.fakeplayerPrinterPlaceDelayTicks.desc": "每次放置/破坏之间的 tick 数（0-100）。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterPreClearAir.name": "投影空气区预清理",
+  "carpet_litematica_ai.rule.fakeplayerPrinterPreClearAir.desc": "打印前自动由上至下挖掉投影范围内本应为空气的原有方块。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterAutoDigEscape.name": "障碍与受困脱困挖掘",
+  "carpet_litematica_ai.rule.fakeplayerPrinterAutoDigEscape.desc": "假人寻路受阻或被困住时，自动挖除挡路的非投影方块脱困。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.name": "生存拟真挖掘",
+  "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.desc": "自动切换背包最优工具、按原版进度破坏并消耗耐久，满包或低耐久时自动暂停提示。",
+  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.name": "工具低耐久保护阈值",
+  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.desc": "工具剩余耐久低于等于该值时停止使用并暂停提示（0 表示不保护）。"
 }
