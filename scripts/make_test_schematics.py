@@ -500,5 +500,31 @@ def main():
     write_schematic(os.path.join(outdir, "test_collab_tower.litematic"), "test_collab_tower",
                     size18, palette18, indices18)
 
+    # 19) 高层楼板塔：10×10×21，每 5 层一块 10×10 石地板，共 5 层。
+    # 只保留楼板与中心目标，专门验证“接入塔登楼 → 楼板连续施工 → 中心不空层”。
+    height19 = 21
+    size19 = (10, height19, 10)
+    palette19 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    mapping19 = {}
+    for floor_y in (0, 5, 10, 15, 20):
+        for x in range(10):
+            for z in range(10):
+                mapping19[(x, floor_y, z)] = "stone"
+    indices19 = indices_from_map(size19, mapping19, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_highrise.litematic"), "test_highrise",
+                    size19, palette19, indices19)
+
+    # 20) 单方块目标：用于低矮走廊/深坑/任意地形的精确站位验证。
+    size20 = (1, 1, 1)
+    palette20 = [
+        palette_entry("minecraft:air"),
+        palette_entry("minecraft:stone"),
+    ]
+    indices20 = indices_from_map(size20, {(0, 0, 0): "stone"}, {"air": 0, "stone": 1})
+    write_schematic(os.path.join(outdir, "test_one.litematic"), "test_one", size20, palette20, indices20)
+
 if __name__ == "__main__":
     main()

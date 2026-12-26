@@ -31,7 +31,17 @@ import java.util.function.Predicate;
 public final class ServerPathfinder {
     public static final double INTERACT_REACH = 4.5;
     public static final double PATH_GOAL_REACH = 4.2;
-    private static final int MAX_NODES = 9000;
+    /** 单次 A* 硬上限；原先 9000 在主线程上叠加多候选搜索时过大。 */
+    private static final int MAX_NODES = 3500;
+    /** 先尝试的低预算近路搜索；找不到时再允许一次高预算搜索。 */
+    private static final int NEAR_SEARCH_NODES = 1200;
+    /** 每个游戏 tick 所有假人共享的主线程寻路预算。 */
+    private static final int TICK_NODE_BUDGET = 12000;
+    private static final int TICK_SEARCH_BUDGET = 8;
+    private static long budgetTick = Long.MIN_VALUE;
+    private static int tickNodesRemaining;
+    private static int tickSearchesRemaining;
+    private static boolean lastSearchBudgetLimited;
     /** 站在临时脚手架上的额外寻路代价：约为普通行走的 8 倍，优先使用已建楼梯/地板。 */
     private static final int SCAFFOLD_SUPPORT_COST = 80;
     /** 沿脚手架柱垂直上下：比绕路/新搭脚手架便宜，也明显低于危险跳落。 */
@@ -50,20 +60,46 @@ public final class ServerPathfinder {
         softObstacles = positions == null || positions.isEmpty() ? Set.of() : Set.copyOf(positions);
     }
 
+    /** 最近一次公开寻路是否因为本 tick 的全局节点/搜索预算耗尽而提前中止。 */
+    public static boolean lastSearchBudgetLimited() {
+        return lastSearchBudgetLimited;
+    }
+
+    private static void beginPublicSearch() {
+        lastSearchBudgetLimited = false;
+    }
+
+    private static boolean beginBudgetedSearch(ServerLevel level) {
+        long tick = level.getGameTime();
+        if (tick != budgetTick) {
+            budgetTick = tick;
+            tickNodesRemaining = TICK_NODE_BUDGET;
+            tickSearchesRemaining = TICK_SEARCH_BUDGET;
+        }
+        if (tickSearchesRemaining <= 0 || tickNodesRemaining <= 0) {
+            lastSearchBudgetLimited = true;
+            return false;
+        }
+        tickSearchesRemaining--;
+        return true;
+    }
+
     /**
      * @return 包含起点与终点的路径；失败时返回空列表。路径中的节点是玩家“脚所在格”。
      *         终点是“任意一个可以用 4.2 格够到目标方块的站立格”。
      */
     public static List<BlockPos> findPath(ServerLevel level, BlockPos startFeet, BlockPos target) {
+        beginPublicSearch();
         if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
         if (withinReachFromFeet(startFeet, target, PATH_GOAL_REACH) && isStandable(level, startFeet)) {
             return List.of(startFeet);
         }
         Predicate<BlockPos> goal = pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH);
         List<BlockPos> preferred = search(level, startFeet,
-                goal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20);
+                goal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20, NEAR_SEARCH_NODES);
         if (!preferred.isEmpty()) return preferred;
-        return search(level, startFeet, goal, target, 24, 20);
+        if (lastSearchBudgetLimited) return List.of();
+        return search(level, startFeet, goal, target, 24, 20, MAX_NODES);
     }
 
     /**
@@ -71,6 +107,7 @@ public final class ServerPathfinder {
      */
     public static List<BlockPos> findPathExcluding(ServerLevel level, BlockPos startFeet, BlockPos target,
                                                    Set<BlockPos> excludedStandPositions) {
+        beginPublicSearch();
         if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
         Predicate<BlockPos> validGoal = pos -> withinReachFromFeet(pos, target, PATH_GOAL_REACH)
                 && (excludedStandPositions == null || !excludedStandPositions.contains(pos))
@@ -80,16 +117,18 @@ public final class ServerPathfinder {
             return List.of(startFeet);
         }
         List<BlockPos> preferred = search(level, startFeet,
-                validGoal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20);
+                validGoal.and(pos -> !isScaffoldingStand(level, pos)), target, 24, 20, NEAR_SEARCH_NODES);
         if (!preferred.isEmpty()) return preferred;
-        return search(level, startFeet, validGoal, target, 24, 20);
+        if (lastSearchBudgetLimited) return List.of();
+        return search(level, startFeet, validGoal, target, 24, 20, MAX_NODES);
     }
 
     /** 走到指定脚部格子（用于脚手架基座/精确站位）。 */
     public static List<BlockPos> findPathToCell(ServerLevel level, BlockPos startFeet, BlockPos goalCell) {
+        beginPublicSearch();
         if (!level.isLoaded(startFeet) || !level.isLoaded(goalCell)) return List.of();
         if (startFeet.equals(goalCell)) return List.of(startFeet);
-        return search(level, startFeet, pos -> pos.equals(goalCell), goalCell, 24, 20);
+        return search(level, startFeet, pos -> pos.equals(goalCell), goalCell, 24, 20, MAX_NODES);
     }
 
     /**
@@ -108,9 +147,10 @@ public final class ServerPathfinder {
      */
     public static List<BlockPos> findTowerBase(ServerLevel level, BlockPos startFeet, BlockPos target,
                                                int maxHeight, Predicate<BlockPos> forbidden) {
+        beginPublicSearch();
         if (!level.isLoaded(startFeet) || !level.isLoaded(target)) return List.of();
         Predicate<BlockPos> isTowerBase = pos -> isTowerBase(level, pos, target, maxHeight, forbidden);
-        return search(level, startFeet, isTowerBase, target, 16, Math.max(24, maxHeight + 2));
+        return search(level, startFeet, isTowerBase, target, 16, Math.max(24, maxHeight + 2), MAX_NODES);
     }
 
     public static boolean isTowerBase(ServerLevel level, BlockPos feet, BlockPos target, int maxHeight) {
@@ -121,6 +161,8 @@ public final class ServerPathfinder {
                                       Predicate<BlockPos> forbidden) {
         if (!isStandable(level, feet)) return false;
         if (forbidden.test(feet)) return false;
+        // Level 3：狭窄竖井/死胡同不搭脚手架，直接跳过基座。
+        if (isNarrowTowerSite(level, feet)) return false;
         int dx = feet.getX() - target.getX();
         int dz = feet.getZ() - target.getZ();
         if (dx == 0 && dz == 0) return false;
@@ -147,7 +189,9 @@ public final class ServerPathfinder {
     }
 
     private static List<BlockPos> search(ServerLevel level, BlockPos startFeet, Predicate<BlockPos> goalTest,
-                                         BlockPos focus, int horizontalMargin, int verticalMargin) {
+                                         BlockPos focus, int horizontalMargin, int verticalMargin,
+                                         int nodeLimit) {
+        if (!beginBudgetedSearch(level)) return List.of();
         int minX = Math.min(startFeet.getX(), focus.getX()) - horizontalMargin;
         int maxX = Math.max(startFeet.getX(), focus.getX()) + horizontalMargin;
         int minZ = Math.min(startFeet.getZ(), focus.getZ()) - horizontalMargin;
@@ -170,7 +214,12 @@ public final class ServerPathfinder {
             if (best != null && best <= current.g) continue;
             closed.put(current.pos, current.g);
             if (current.g != gScore.getOrDefault(current.pos, Integer.MAX_VALUE)) continue;
-            if (++expanded > MAX_NODES) break;
+            if (++expanded > nodeLimit) break;
+            if (tickNodesRemaining <= 0) {
+                lastSearchBudgetLimited = true;
+                break;
+            }
+            tickNodesRemaining--;
 
             if (goalTest.test(current.pos)) {
                 goal = current.pos;
@@ -180,6 +229,7 @@ public final class ServerPathfinder {
             for (Neighbor neighbor : neighbors(level, current.pos, minX, maxX, minY, maxY, minZ, maxZ)) {
                 int stepCost = neighbor.cost;
                 if (softObstacles.contains(neighbor.pos)) stepCost += COLLAB_SOFT_OBSTACLE_COST;
+                stepCost += narrowPenalty(level, neighbor.pos);
                 int ng = current.g + stepCost;
                 if (ng >= gScore.getOrDefault(neighbor.pos, Integer.MAX_VALUE)) continue;
                 Integer closedG = closed.get(neighbor.pos);
@@ -285,6 +335,10 @@ public final class ServerPathfinder {
                     }
                 }
                 if (clear) {
+                    if (drop >= 2 && !hasPitEscape(level, down)) {
+                        // 不跳进 2~3 格深的死坑：落点必须能同层走出或 1 格跳出。
+                        break;
+                    }
                     result.add(new Neighbor(down,
                             10 + drop * 6 + hazardPenalty(level, down) + supportPenalty(level, down)));
                 }
@@ -312,6 +366,71 @@ public final class ServerPathfinder {
             }
         }
         return result;
+    }
+
+    /** 掉落 2 格以上的落点至少要有同层出口或 1 格跳出的出口，避免进 1x1 深坑出不来。 */
+    public static boolean hasPitEscape(ServerLevel level, BlockPos feet) {
+        if (!isStandable(level, feet)) return false;
+        // 柱内脚手架本身可以攀爬，不算死坑。
+        if (level.isLoaded(feet.below())
+                && (level.getBlockState(feet.below()).is(Blocks.SCAFFOLDING)
+                || level.getBlockState(feet).is(Blocks.SCAFFOLDING)
+                || level.getBlockState(feet.above()).is(Blocks.SCAFFOLDING))) {
+            return true;
+        }
+        boolean canJump = isHeadClearForJump(level, feet);
+        for (Direction dir : CARDINALS) {
+            BlockPos side = feet.relative(dir);
+            if (isStandable(level, side)) return true;
+            if (canJump) {
+                BlockPos up = side.above();
+                if (isStandable(level, up) && isHeadClearForJump(level, up)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSolidObstacle(ServerLevel level, BlockPos pos) {
+        if (!level.isLoaded(pos)) return true;
+        return !level.getBlockState(pos).getCollisionShape(level, pos).isEmpty();
+    }
+
+    /** 水平四个方向中，脚部或头部有实心碰撞的方向数量。 */
+    public static int narrowSides(ServerLevel level, BlockPos feet) {
+        int blocked = 0;
+        for (Direction dir : CARDINALS) {
+            BlockPos side = feet.relative(dir);
+            if (isSolidObstacle(level, side) || isSolidObstacle(level, side.above())) blocked++;
+        }
+        return blocked;
+    }
+
+    /** 导航降速/窄道代价：两侧及以上被挡，或头顶空间不足。 */
+    public static boolean isNarrowSpace(ServerLevel level, BlockPos feet) {
+        return narrowSides(level, feet) >= 2 || !isHeadClearForJump(level, feet);
+    }
+
+    /** 连续上下都被实心挡住的竖井面；地板中间的洞不算竖井。 */
+    public static int narrowVerticalSides(ServerLevel level, BlockPos feet) {
+        int blocked = 0;
+        for (Direction dir : CARDINALS) {
+            BlockPos side = feet.relative(dir);
+            if (isSolidObstacle(level, side) && isSolidObstacle(level, side.above())) blocked++;
+        }
+        return blocked;
+    }
+
+    /** 禁止搭脚手架的死胡同/窄竖井：三面及以上被封，或头顶净空不足。 */
+    public static boolean isNarrowTowerSite(ServerLevel level, BlockPos feet) {
+        return narrowVerticalSides(level, feet) >= 3 || !level.isLoaded(feet.above(2))
+                || !isBodySpace(level, feet.above(2)) || !isHeadClearForJump(level, feet);
+    }
+
+    private static int narrowPenalty(ServerLevel level, BlockPos feet) {
+        int blocked = narrowSides(level, feet);
+        int penalty = blocked * 3;
+        if (!isHeadClearForJump(level, feet)) penalty += 12;
+        return penalty;
     }
 
     private static int hazardPenalty(ServerLevel level, BlockPos feet) {

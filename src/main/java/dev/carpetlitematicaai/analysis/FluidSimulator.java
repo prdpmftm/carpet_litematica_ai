@@ -42,8 +42,10 @@ public final class FluidSimulator {
 
     public record Result(boolean safe, Set<BlockPos> flow, Map<BlockPos, String> hazards,
                          int spillCells, int blockerCells, int fragileCells,
-                         Set<BlockPos> blockerPositions, Set<BlockPos> waterPlantPositions) {
+                         Set<BlockPos> blockerPositions, Set<BlockPos> waterPlantPositions,
+                         boolean deferred) {
         public String summary() {
+            if (deferred) return "流体模拟预算用尽，稍后重试";
             if (safe) {
                 return "安全（模拟 " + flow.size() + " 格" + (spillCells > 0 ? "，其中计划外扩散 " + spillCells + " 格" : "") + "）";
             }
@@ -65,7 +67,7 @@ public final class FluidSimulator {
         FluidState sourceFluidState = sourceState.getFluidState();
         Fluid fluid = sourceFluidState.getType();
         if (sourceFluidState.isEmpty()) {
-            return new Result(true, Set.of(), Map.of(), 0, 0, 0, Set.of(), Set.of());
+            return new Result(true, Set.of(), Map.of(), 0, 0, 0, Set.of(), Set.of(), false);
         }
         int maxSpread = fluid == Fluids.LAVA && level.dimension() != Level.NETHER ? 3 : 7;
 
@@ -115,7 +117,7 @@ public final class FluidSimulator {
         }
 
         return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0],
-                Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions));
+                Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions), false);
     }
 
     private static void enqueue(BlockPos pos, int horizontal, boolean falling, Map<BlockPos, Integer> strength,

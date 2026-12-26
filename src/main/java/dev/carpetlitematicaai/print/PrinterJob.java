@@ -81,6 +81,7 @@ public final class PrinterJob {
 
     private enum WaitKind { SOFT, HARD, DEFERRED_REACH }
     private record WaitInfo(WaitKind kind, String message, boolean skippable) {}
+    private record NegativeRegion(BlockPos source, int until, Vec3 playerPos) {}
     private record Candidate(BlockPos rel, int priority, boolean overhead, double distanceSq,
                              double centerDistanceSq, int waterRank, int collabRank) {}
 
@@ -89,6 +90,10 @@ public final class PrinterJob {
     private static final int MAX_DEFERRED_RETRIES = 3;
     private static final int TICKET_RADIUS = 1;
     private static final int DEFERRED_REACH_COOLDOWN = 60;
+    private static final int DEFERRED_REACH_MISSED = 160;
+    private static final int DEFERRED_REACH_FINAL = 320;
+    private static final int NEGATIVE_REGION_COOLDOWN = 80;
+    private static final int NEGATIVE_REGION_MOVE_DISTANCE_SQR = 16;
     private static final int DEFERRED_REACH_MOVED_COOLDOWN = 15;
     private static final int ACTIVE_STALL_TIMEOUT = 1200;
     private static final int RAIL_RECHECK_TICKS = 2;
@@ -134,6 +139,7 @@ public final class PrinterJob {
     private int lastSoftMismatches = 0;
     private int finalIdleTicks = 0;
     private int globalIdleTicks = 0;
+    private int nextSelectionScanTick = 0;
     private boolean finalSoftCorrected = false;
     private long scaffoldHoldUntil = 0;
     private boolean scaffoldRetainedForNextLayer = false;
@@ -147,6 +153,9 @@ public final class PrinterJob {
     private final Map<BlockPos, Integer> retryAfter = new HashMap<>();
     private final Map<BlockPos, BlockPos> deferredReachFrom = new HashMap<>();
     private final Map<BlockPos, Integer> deferAttempts = new HashMap<>();
+    private final Map<BlockPos, Integer> deferMovedRetryAt = new HashMap<>();
+    private final Map<BlockPos, String> deferLastReason = new HashMap<>();
+    private final Map<BlockPos, NegativeRegion> negativeReach = new HashMap<>();
     private final Map<BlockPos, Integer> targetAttempts = new HashMap<>();
     private final Map<BlockPos, String> deferredFluidSummaries = new LinkedHashMap<>();
     private String fluidLayerNote = "";
@@ -154,6 +163,7 @@ public final class PrinterJob {
     private final Set<ChunkPos> tickets = new HashSet<>();
 
     private BlockPos activeTarget;
+    private BlockPos proactiveAccessTarget;
     private int activeSinceTick = 0;
     private Item restockItem;
     private SupplyPointManager.SupplyPoint restockSupply;
@@ -229,7 +239,7 @@ public final class PrinterJob {
         this.lastScopedLayer = maxLayer;
         this.currentLayer = this.firstScopedLayer;
         this.scheduler = new BuildScheduler(schematic, scoped);
-        this.scaffolds.setBlockChangeListener(pos -> fluidCache.markDirtyAround(pos));
+        this.scaffolds.setBlockChangeListener(this::markWorldChanged);
         if (collab != null) {
             this.currentLayer = Math.max(firstScopedLayer, Math.min(collab.sharedLayer(), lastScopedLayer));
             this.scaffolds.setCollab(collab, playerName);
@@ -282,7 +292,7 @@ public final class PrinterJob {
         this.collab = context;
         this.fluidCache = context.fluidCache();
         this.scaffolds.setCollab(context, playerName);
-        this.scaffolds.setBlockChangeListener(pos -> fluidCache.markDirtyAround(pos));
+        this.scaffolds.setBlockChangeListener(this::markWorldChanged);
         if (!finalizing && buildOrder().usesLayers() && currentLayer < context.sharedLayer()) {
             currentLayer = Math.min(context.sharedLayer(), lastScopedLayer);
             layerVerifyFailures = 0;
@@ -522,7 +532,46 @@ public final class PrinterJob {
     }
 
     public void notifyBlockChange(BlockPos pos) {
+        markWorldChanged(pos);
+    }
+
+    private void markWorldChanged(BlockPos pos) {
+        if (pos == null) return;
         fluidCache.markDirtyAround(pos);
+        invalidateNegativeReachAround(pos);
+    }
+
+    private static BlockPos regionKey(BlockPos world) {
+        return new BlockPos(world.getX() >> 2, world.getY() >> 2, world.getZ() >> 2);
+    }
+
+    private void invalidateNegativeReachAround(BlockPos pos) {
+        if (negativeReach.isEmpty()) return;
+        BlockPos key = regionKey(pos);
+        negativeReach.entrySet().removeIf(entry -> {
+            BlockPos region = entry.getKey();
+            return Math.abs(region.getX() - key.getX()) <= 1
+                    && Math.abs(region.getY() - key.getY()) <= 1
+                    && Math.abs(region.getZ() - key.getZ()) <= 1;
+        });
+    }
+
+    private void pruneNegativeReach(Vec3 playerPos) {
+        if (negativeReach.isEmpty()) return;
+        negativeReach.entrySet().removeIf(entry -> {
+            NegativeRegion region = entry.getValue();
+            return tickCount >= region.until()
+                    || (region.playerPos() != null && playerPos != null
+                    && region.playerPos().distanceToSqr(playerPos) > NEGATIVE_REGION_MOVE_DISTANCE_SQR);
+        });
+    }
+
+    private void deferForBudget(BlockPos rel, ServerPlayer player, String reason) {
+        retryAfter.put(rel, tickCount + 3);
+        if (player != null) deferredReachFrom.put(rel, player.blockPosition().immutable());
+        CarpetLitematicaAiMod.LOGGER.debug("假人 {} 目标 {} 暂缓（寻路预算）：{}",
+                playerName, rel.toShortString(), reason);
+        abortActive(rel, WaitKind.SOFT, "寻路预算耗尽，稍后重试");
     }
 
     public void onSupplyChanged() {
@@ -680,6 +729,8 @@ public final class PrinterJob {
         }
         collab.releaseTarget(this, rel);
         activeTarget = null;
+        proactiveAccessTarget = null;
+        nextSelectionScanTick = 0;
         stopNavigation();
         collabYieldReason = reason;
         collabStalled = stalled;
@@ -692,6 +743,7 @@ public final class PrinterJob {
     }
 
     private boolean selectAndStart(ServerPlayer player) {
+        if (tickCount < nextSelectionScanTick && !finalizing && restockItem == null) return false;
         if (collab != null) {
             collabWaitingFor = "";
             collabWaitingSince = 0;
@@ -714,17 +766,20 @@ public final class PrinterJob {
         softPending.clear();
         Item restockSuggestion = null;
         BlockPos playerFeet = player.blockPosition();
+        pruneNegativeReach(new Vec3(player.getX(), player.getY(), player.getZ()));
 
         for (BlockPos rel : rels) {
             int waitUntil = retryAfter.getOrDefault(rel, 0);
             if (waitUntil > tickCount) {
                 WaitInfo existingWait = waitReasons.get(rel);
                 BlockPos deferredPos = deferredReachFrom.get(rel);
+                Integer movedRetryAt = deferMovedRetryAt.get(rel);
                 boolean movedAway = existingWait != null
                         && existingWait.kind() == WaitKind.DEFERRED_REACH
                         && deferredPos != null
                         && deferredPos.distSqr(playerFeet) >= 4.0
-                        && tickCount >= waitUntil - (DEFERRED_REACH_COOLDOWN - DEFERRED_REACH_MOVED_COOLDOWN);
+                        && movedRetryAt != null
+                        && tickCount >= movedRetryAt;
                 if (!movedAway) continue;
             }
             if (hardBlocked.containsKey(rel)) continue;
@@ -735,8 +790,12 @@ public final class PrinterJob {
             if (target.skipPlacement()) continue;
             BlockPos world = schematic.toWorld(anchor, target);
 
+            NegativeRegion negative = negativeReach.get(regionKey(world));
+            if (negative != null && !rel.equals(negative.source())) continue;
+
             // 当前脚手架还在时，只选择能从脚手架位置到达的目标；下层目标允许经安全下降到达。
-            if (reusingScaffold && !canUseScaffoldForTarget(player, world)) continue;
+            // 不再禁止“脚手架就位后走下建筑继续施工”：留空则交给导航判断可达性，
+            // 高层目标可由 retargetOrExtend 原地加高，避免拆回地面重搭。
 
             if (!level.isLoaded(world)) {
                 ensureChunk(world);
@@ -844,6 +903,10 @@ public final class PrinterJob {
                 }
                 FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
                         relPos -> scopedTargets.contains(relPos));
+                if (result.deferred()) {
+                    setWait(rel, WaitKind.SOFT, result.summary());
+                    continue;
+                }
                 if (!result.safe()) {
                     deferredFluidSummaries.put(rel, result.summary());
                     setWait(rel, WaitKind.SOFT, "流体延后：" + result.summary());
@@ -944,7 +1007,18 @@ public final class PrinterJob {
         }
 
         if (candidates.isEmpty()) {
+            nextSelectionScanTick = tickCount + 5;
             if (reusingScaffold) {
+                if (scaffolds.isAccessTower()) {
+                    // 接入塔是多层施工的升降通道，不能在玩家下楼前当作普通外侧作业塔回收。
+                    if (finalizing) {
+                        scaffoldRetainedForNextLayer = false;
+                        requestScaffoldTeardown();
+                    } else {
+                        scaffoldRetainedForNextLayer = true;
+                    }
+                    return false;
+                }
                 if (order.usesLayers() && !finalizing && !hasPendingCurrentLayerOutsideReach()) {
                     // 本层没有可放的方块，但可能只是还要先校验/推进到下一层。
                     // 保留脚手架，让 handleNoCandidate 完成层校验后再继续使用。
@@ -1002,7 +1076,10 @@ public final class PrinterJob {
             }
             setWait(candidate.rel(), WaitKind.SOFT, "等待其他假人释放协作目标格");
         }
-        if (best == null) return false;
+        if (best == null) {
+            nextSelectionScanTick = tickCount + 5;
+            return false;
+        }
         activeTarget = best.rel;
         activeSinceTick = tickCount;
         collabLastProgressAt = level.getGameTime();
@@ -1020,7 +1097,8 @@ public final class PrinterJob {
         if (reusingScaffold) {
             BlockTarget target = schematic.targets().get(best.rel);
             if (target != null) {
-                scaffolds.retarget(schematic.toWorld(anchor, target), level.getGameTime());
+                scaffolds.retargetOrExtend(level, player, navigator,
+                        schematic.toWorld(anchor, target));
             }
             scaffoldHoldUntil = 0;
             scaffoldRetainedForNextLayer = false;
@@ -1053,12 +1131,133 @@ public final class PrinterJob {
         return navigator.withinInteractReach(world);
     }
 
-    private boolean canUseScaffoldForTarget(ServerPlayer player, BlockPos world) {
-        if (canInteractNow(world)) return true;
+    /**
+     * Level 1 接入点：在假人附近的已建投影表面上，找最矮且最近的可行走格。
+     * 只做局部扫描，真正的可达性/基座搜索交给 ScaffoldManager 的预算化 A*。
+     */
+    private List<BlockPos> findAccessCandidates(ServerPlayer player, BlockPos targetWorld, boolean sameLevelOnly) {
         BlockPos feet = player.blockPosition();
-        if (world.getY() >= feet.getY()) return false;
-        if (!ServerPathfinder.isScaffoldingStand(level, feet)) return false;
-        return !ServerPathfinder.findPath(level, feet, world).isEmpty();
+        if (targetWorld.getY() - feet.getY() < 4) return List.of();
+        int minY = feet.getY() + 2;
+        int maxY = Math.min(feet.getY() + ScaffoldManager.MAX_ACCESS_HEIGHT, targetWorld.getY());
+        if (minY > maxY) return List.of();
+        List<BlockPos> candidates = new ArrayList<>();
+        for (int dx = -8; dx <= 8; dx++) {
+            for (int dz = -8; dz <= 8; dz++) {
+                for (int y = minY; y <= maxY; y++) {
+                    BlockPos cell = new BlockPos(feet.getX() + dx, y, feet.getZ() + dz);
+                    if (cell.equals(targetWorld) || cell.equals(feet)) continue;
+                    if (sameLevelOnly && cell.getY() != targetWorld.getY()) continue;
+                    if (!level.isLoaded(cell)) continue;
+                    if (!ServerPathfinder.isStandable(level, cell)) continue;
+                    if (ServerPathfinder.isNarrowTowerSite(level, cell)) continue;
+                    if (!isAccessSupport(cell.below())) continue;
+                    candidates.add(cell.immutable());
+                }
+            }
+        }
+        candidates.sort((a, b) -> {
+            int cmp = Integer.compare(a.getY(), b.getY());
+            if (cmp != 0) return cmp;
+            return Double.compare(a.distSqr(feet), b.distSqr(feet));
+        });
+        return candidates;
+    }
+
+    private boolean isAccessSupport(BlockPos support) {
+        BlockPos rel = schematic.toRelative(anchor, support);
+        if (rel == null || !scopedTargets.contains(rel)) return false;
+        BlockTarget target = schematic.targets().get(rel);
+        if (target == null || target.state() == null || target.fluid() || target.skipPlacement()) return false;
+        if (!level.getBlockState(support).is(target.state().getBlock())) return false;
+        // 只接受楼板/平台边缘，不接受一格宽的墙顶接入点；否则会反复从墙上掉回地面。
+        int solidNeighbors = 0;
+        for (Direction direction : Direction.Plane.HORIZONTAL) {
+            BlockPos side = support.relative(direction);
+            if (!level.isLoaded(side)) continue;
+            if (!level.getBlockState(side).getCollisionShape(level, side).isEmpty()) solidNeighbors++;
+        }
+        return solidNeighbors >= 3;
+    }
+
+    /**
+     * Level 1 主动接入：目标比假人高出一层以上，且目标层已有可走的建筑地板时，
+     * 先回收失去作用的旧塔，改搭短接入塔登上去，避免先在低处砌墙把入口封死。
+     */
+    private boolean tryProactiveAccess(BlockPos rel, ServerPlayer player, BlockPos world) {
+        if (!PrinterSettings.allowScaffold() || scaffolds.isTearingDown()) return false;
+        if (world.getY() <= player.blockPosition().getY() + 1) return false;
+        if (rel.equals(proactiveAccessTarget) && !scaffolds.isAccessTower()) return false;
+        if (scaffolds.hasPlan() && !scaffolds.isReady()) return false;
+        List<BlockPos> candidates = findAccessCandidates(player, world, false);
+        if (candidates.isEmpty()) {
+            proactiveAccessTarget = rel;
+            return false;
+        }
+        if (scaffolds.hasPlan()) {
+            if (scaffolds.isPlayerOnTower(player)) {
+                BlockPos towerBase = scaffolds.base();
+                if (towerBase != null) {
+                    for (BlockPos accessFeet : candidates) {
+                        if (Math.abs(accessFeet.getX() - towerBase.getX())
+                                + Math.abs(accessFeet.getZ() - towerBase.getZ()) != 1) continue;
+                        if (scaffolds.extendTowerForAccess(level, player, navigator, world, accessFeet)) {
+                            proactiveAccessTarget = rel;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (scaffolds.isAccessTower()) {
+                BlockPos towerBase = scaffolds.base();
+                BlockPos towerTop = scaffolds.towerTopStandCell();
+                if (towerBase != null && towerTop != null) {
+                    for (BlockPos accessFeet : candidates) {
+                        if (Math.abs(accessFeet.getX() - towerBase.getX())
+                                + Math.abs(accessFeet.getZ() - towerBase.getZ()) != 1) continue;
+                        int requiredTop = accessFeet.getY() - 1;
+                        if (requiredTop > scaffolds.currentTopY()
+                                && requiredTop - scaffolds.baseY() + 1 <= ScaffoldManager.MAX_TOWER_HEIGHT) {
+                            // 回塔失败/卡在楼板边缘时，安全回到自建接入塔顶再继续加高；
+                            // 这只发生在接入塔的升降通道上，不会跨越目标格或墙体。
+                            player.teleportTo(towerBase.getX() + 0.5, towerTop.getY(),
+                                    towerBase.getZ() + 0.5);
+                            CarpetLitematicaAiMod.LOGGER.info(
+                                    "假人 {} 已回到接入塔顶 {} 继续加高（目标层 Y={}）",
+                                    playerName, towerTop.toShortString(), world.getY());
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            requestScaffoldTeardown();
+            return true;
+        }
+        if (!scaffolds.isIdle()) return false;
+        int tried = 0;
+        for (BlockPos accessFeet : candidates) {
+            if (tried++ >= 2) break;
+            if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet,
+                    pos -> {
+                        BlockPos relPos = schematic.toRelative(anchor, pos);
+                        return relPos != null && scopedTargets.contains(relPos);
+                    })) {
+                proactiveAccessTarget = rel;
+                navigator.stop();
+                return true;
+            }
+            String accessError = scaffolds.takeError();
+            if (ServerPathfinder.lastSearchBudgetLimited()
+                    || (accessError != null && accessError.contains("预算"))) {
+                proactiveAccessTarget = rel;
+                deferForBudget(rel, player, "接入脚手架寻路预算耗尽");
+                return true;
+            }
+        }
+        proactiveAccessTarget = rel;
+        return false;
     }
 
     private void requestScaffoldTeardown() {
@@ -1193,7 +1392,7 @@ public final class PrinterJob {
                 continue;
             }
             if (level.setBlock(world, placementState(target), Block.UPDATE_ALL)) {
-                fluidCache.markDirtyAround(world);
+                markWorldChanged(world);
                 verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
                 scheduleRailChecks(rel, world, target);
             } else {
@@ -1230,6 +1429,8 @@ public final class PrinterJob {
         if (target == null) {
             if (collab != null) collab.releaseTarget(this, rel);
             activeTarget = null;
+            proactiveAccessTarget = null;
+            nextSelectionScanTick = 0;
             return;
         }
         BlockPos world = schematic.toWorld(anchor, target);
@@ -1307,6 +1508,10 @@ public final class PrinterJob {
             }
             FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
                     relPos -> scopedTargets.contains(relPos));
+            if (result.deferred()) {
+                abortActive(rel, WaitKind.SOFT, result.summary());
+                return;
+            }
             if (!result.safe()) {
                 deferredFluidSummaries.put(rel, result.summary());
                 abortActive(rel, WaitKind.SOFT, "流体延后：" + result.summary());
@@ -1372,15 +1577,9 @@ public final class PrinterJob {
             }
         }
 
+        if (tryProactiveAccess(rel, player, world)) return;
+
         if (!canInteractNow(world)) {
-            if (scaffolds.isReady()
-                    && !navigator.isScaffoldingDescending()
-                    && !navigator.isScaffoldingAscending()
-                    && !navigator.isScaffoldingExitRequired()) {
-                // 在临时脚手架上够不到目标：先安全回收脚手架并延后该目标，避免在塔顶盲目移动
-                deferReach(rel, player, "当前脚手架位置够不到目标，先安全回收绕行");
-                return;
-            }
             if (!PrinterSettings.allowMove()) {
                 abortActive(rel, WaitKind.HARD, "移动权限关闭（fakeplayerPrinterAllowMove=false）");
                 return;
@@ -1392,7 +1591,44 @@ public final class PrinterJob {
             ServerNavigator.Status status = navigator.tickTowards(level, world);
             if (status == ServerNavigator.Status.NO_PATH) {
                 String navReason = navigator.lastFailureReason();
+                if (navReason != null && navReason.contains("预算")) {
+                    deferForBudget(rel, player, navReason);
+                    return;
+                }
+                // 已就位的塔优先原地加高服务当前层，避免拆回地面重搭。
+                if (scaffolds.isReady() && scaffolds.isPlayerOnTower(player)
+                        && world.getY() - 2 > scaffolds.currentTopY()
+                        && scaffolds.retargetOrExtend(level, player, navigator, world)) {
+                    navigator.stop();
+                    return;
+                }
                 if (PrinterSettings.allowScaffold() && scaffolds.isIdle()) {
+                    // Level 1：优先尝试建筑边缘的短接入塔（≤16 格），上去后步行完成整层。
+                    List<BlockPos> accessCandidates = findAccessCandidates(player, world, false);
+                    if (!accessCandidates.isEmpty()) {
+                        CarpetLitematicaAiMod.LOGGER.debug("假人 {} 接入候选 {} 个，最近/最低 {}（目标 {}）",
+                                playerName, accessCandidates.size(), accessCandidates.get(0).toShortString(),
+                                world.toShortString());
+                    }
+                    int triedAccess = 0;
+                    for (BlockPos accessFeet : accessCandidates) {
+                        if (triedAccess++ >= 2) break;
+                        if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet,
+                                pos -> {
+                                    BlockPos relPos = schematic.toRelative(anchor, pos);
+                                    return relPos != null && scopedTargets.contains(relPos);
+                                })) {
+                            retryAfter.remove(rel);
+                            navigator.stop();
+                            return;
+                        }
+                        String accessError = scaffolds.takeError();
+                        if (ServerPathfinder.lastSearchBudgetLimited()
+                                || (accessError != null && accessError.contains("预算"))) {
+                            deferForBudget(rel, player, "接入脚手架寻路预算耗尽");
+                            return;
+                        }
+                    }
                     if (scaffolds.startToward(level, player, navigator, world,
                             pos -> {
                                 BlockPos relPos = schematic.toRelative(anchor, pos);
@@ -1403,6 +1639,11 @@ public final class PrinterJob {
                         return;
                     }
                     String towerError = scaffolds.takeError();
+                    if (ServerPathfinder.lastSearchBudgetLimited()
+                            || (towerError != null && towerError.contains("预算"))) {
+                        deferForBudget(rel, player, "脚手架寻路预算耗尽");
+                        return;
+                    }
                     int targetDy = world.getY() - player.blockPosition().getY();
                     String bridgeError = null;
                     if (targetDy >= 0 && targetDy <= 1
@@ -1519,10 +1760,13 @@ public final class PrinterJob {
         softPending.remove(rel);
         targetAttempts.remove(rel);
         deferAttempts.remove(rel);
+        deferLastReason.remove(rel);
         pendingAbort = false;
         pendingAbortKind = null;
         pendingAbortMessage = "";
         if (activeTarget != null && activeTarget.equals(rel)) activeTarget = null;
+        proactiveAccessTarget = null;
+        nextSelectionScanTick = 0;
         // 保持下一 tick 重新扫描；不需要额外 cooldown
     }
 
@@ -1531,7 +1775,8 @@ public final class PrinterJob {
      * 等拆完后的 tickActive 再真正 clearActive，避免假人被困在塔顶。
      */
     private void abortActive(BlockPos rel, WaitKind kind, String message) {
-        if (scaffolds.hasPlan()) {
+        // 接入塔是多层施工的升降通道；目标暂时不可达时保留塔，等下一轮/下一层继续使用。
+        if (scaffolds.hasPlan() && !scaffolds.isAccessTower()) {
             pendingAbort = true;
             pendingAbortKind = kind;
             pendingAbortMessage = message;
@@ -1548,7 +1793,9 @@ public final class PrinterJob {
     private void clearActive(BlockPos rel, WaitKind kind, String message) {
         if (collab != null) collab.releaseTarget(this, rel);
         activeTarget = null;
+        proactiveAccessTarget = null;
         stopNavigation();
+        nextSelectionScanTick = 0;
         setWait(rel, kind, message);
     }
 
@@ -1565,6 +1812,10 @@ public final class PrinterJob {
             targetAttempts.remove(rel);
             retryAfter.remove(rel);
             deferredReachFrom.remove(rel);
+            deferMovedRetryAt.remove(rel);
+            deferLastReason.remove(rel);
+            BlockTarget target = schematic.targets().get(rel);
+            if (target != null) negativeReach.remove(regionKey(schematic.toWorld(anchor, target)));
             waitReasons.remove(rel);
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，停止重试（{}）",
                     playerName, rel.toShortString(), blockedReason);
@@ -1572,12 +1823,25 @@ public final class PrinterJob {
             abortActive(rel, WaitKind.HARD, "阻塞：" + blockedReason);
             return;
         }
-        retryAfter.put(rel, tickCount + DEFERRED_REACH_COOLDOWN);
+        int cooldown = attempts == 1 ? DEFERRED_REACH_COOLDOWN
+                : attempts == 2 ? DEFERRED_REACH_MISSED : DEFERRED_REACH_FINAL;
+        retryAfter.put(rel, tickCount + cooldown);
+        deferMovedRetryAt.put(rel, tickCount + DEFERRED_REACH_MOVED_COOLDOWN);
         if (player != null) {
             deferredReachFrom.put(rel, player.blockPosition().immutable());
+            BlockTarget target = schematic.targets().get(rel);
+            if (target != null) {
+                BlockPos world = schematic.toWorld(anchor, target);
+                negativeReach.put(regionKey(world),
+                        new NegativeRegion(rel, tickCount + NEGATIVE_REGION_COOLDOWN,
+                                new Vec3(player.getX(), player.getY(), player.getZ())));
+            }
         }
-        CarpetLitematicaAiMod.LOGGER.info("假人 {} 暂时延后目标 {}（DEFERRED_REACH）：{}",
-                playerName, rel.toShortString(), msg);
+        String previousReason = deferLastReason.put(rel, msg);
+        if (attempts == 1 || !msg.equals(previousReason)) {
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 暂时延后目标 {}（DEFERRED_REACH，第 {} 次）：{}",
+                    playerName, rel.toShortString(), attempts, msg);
+        }
         abortActive(rel, WaitKind.DEFERRED_REACH, "暂时不可达：" + msg);
     }
 
@@ -1614,7 +1878,7 @@ public final class PrinterJob {
         if (!level.setBlock(world, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL)) {
             return "服务器拒绝移除该方块";
         }
-        fluidCache.markDirtyAround(world);
+        markWorldChanged(world);
         if (!drops.isEmpty()) {
             for (ItemStack drop : drops) MaterialHelper.giveOrDrop(player, drop);
         }
@@ -1653,12 +1917,12 @@ public final class PrinterJob {
             BlockState now = level.getBlockState(world);
             if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
         }
-        fluidCache.markDirtyAround(world);
+        markWorldChanged(world);
         if (companion != null && !level.getBlockState(companion.pos()).equals(companion.state())) {
             if (!level.setBlock(companion.pos(), companion.state(), Block.UPDATE_ALL)) {
                 return "另一半方块放置失败：" + schematic.toRelative(anchor, companion.pos());
             }
-            fluidCache.markDirtyAround(companion.pos());
+            markWorldChanged(companion.pos());
         }
 
         FluidState fluidState = expected.getFluidState();
@@ -1716,7 +1980,7 @@ public final class PrinterJob {
         if (!level.setBlock(world, expected, Block.UPDATE_ALL)) {
             return "服务器拒绝水化该方块";
         }
-        fluidCache.markDirtyAround(world);
+        markWorldChanged(world);
         if (!player.isCreative()) {
             if (target.extraItem() == null
                     || !MaterialHelper.consumeOne(player, target.extraItem())) {
@@ -2021,6 +2285,11 @@ public final class PrinterJob {
 
             FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
                     relPos -> scopedTargets.contains(relPos));
+            if (result.deferred()) {
+                fluidLayerNote = "本层水源 " + world.toShortString() + " " + result.summary();
+                setWait(rel, WaitKind.SOFT, result.summary());
+                return true;
+            }
             if (result.safe()) {
                 fluidLayerNote = "本层水源 " + world.toShortString() + " 已具备放水条件，等待放置";
                 setWait(rel, WaitKind.SOFT, "本层流体已就绪，等待放置");
@@ -2109,6 +2378,7 @@ public final class PrinterJob {
             if (!level.isLoaded(world)) continue;
             FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
                     relPos -> scopedTargets.contains(relPos));
+            if (result.deferred()) continue;
             reach.addAll(result.flow());
         }
         return reach;
@@ -2116,12 +2386,34 @@ public final class PrinterJob {
 
     private void handleNoCandidate(ServerPlayer player) {
         BuildOrder order = buildOrder();
+        if (PrinterSettings.allowScaffold() && !scaffolds.isTearingDown()) {
+            // 本层目标都被延后时，仍要主动维护接入塔；否则塔顶会停在低层，
+            // 下一层目标只能反复延后而永远等不到新的接入。
+            for (BlockPos rel : waitReasons.keySet()) {
+                BlockTarget target = schematic.targets().get(rel);
+                if (target == null || !scopedTargets.contains(rel)) continue;
+                BlockPos world = schematic.toWorld(anchor, target);
+                if (world.getY() <= player.blockPosition().getY() + 1) continue;
+                if (tryProactiveAccess(rel, player, world)) return;
+            }
+            for (BlockPos rel : blockingIssues.keySet()) {
+                BlockTarget target = schematic.targets().get(rel);
+                if (target == null || !scopedTargets.contains(rel)) continue;
+                BlockPos world = schematic.toWorld(anchor, target);
+                if (world.getY() <= player.blockPosition().getY() + 1) continue;
+                if (tryProactiveAccess(rel, player, world)) return;
+            }
+        }
         if (scaffolds.hasPlan()) {
             if (scaffolds.isTearingDown()) {
                 scaffolds.tick(level, player, navigator);
                 return;
             }
             if (!scaffolds.isReady()) {
+                return;
+            }
+            if (finalizing) {
+                requestScaffoldTeardown();
                 return;
             }
             boolean canAdvanceLayerWithScaffold = scaffoldRetainedForNextLayer
@@ -2343,6 +2635,9 @@ public final class PrinterJob {
     private void clearWait(BlockPos rel) {
         waitReasons.remove(rel);
         deferredReachFrom.remove(rel);
+        deferMovedRetryAt.remove(rel);
+        BlockTarget target = schematic.targets().get(rel);
+        if (target != null) negativeReach.remove(regionKey(schematic.toWorld(anchor, target)));
     }
 
     /** 是否仍有等待冷却、可再次尝试的 DEFERRED_REACH 目标。 */

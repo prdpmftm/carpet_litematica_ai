@@ -1,5 +1,6 @@
 package dev.carpetlitematicaai.analysis;
 
+import dev.carpetlitematicaai.CarpetLitematicaAiMod;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -8,6 +9,7 @@ import net.minecraft.world.level.material.Fluid;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -20,6 +22,7 @@ import java.util.function.Predicate;
 public final class FluidFlowCache {
     public static final int HORIZONTAL_RADIUS = 8;
     public static final int VERTICAL_RADIUS = 4;
+    private static final int MAX_SIMULATIONS_PER_TICK = 2;
 
     private static final class Entry {
         final Fluid fluid;
@@ -37,6 +40,9 @@ public final class FluidFlowCache {
     private long hits;
     private long recomputes;
     private long dirtyMarks;
+    private long budgetTick = Long.MIN_VALUE;
+    private int simulationsThisTick;
+    private boolean warnedSimulationError;
 
     public FluidSimulator.Result get(ServerLevel level, BlockState sourceState, BlockPos source,
                                      LitematicSchematic schematic, BlockPos anchor) {
@@ -52,11 +58,34 @@ public final class FluidFlowCache {
             hits++;
             return existing.result;
         }
-        FluidSimulator.Result result = FluidSimulator.simulate(level, sourceState, source, schematic, anchor,
-                targetScope);
+        long tick = level.getGameTime();
+        if (tick != budgetTick) {
+            budgetTick = tick;
+            simulationsThisTick = 0;
+        }
+        if (simulationsThisTick >= MAX_SIMULATIONS_PER_TICK) {
+            return deferredResult(source);
+        }
+        simulationsThisTick++;
+        FluidSimulator.Result result;
+        try {
+            result = FluidSimulator.simulate(level, sourceState, source, schematic, anchor, targetScope);
+        } catch (RuntimeException e) {
+            if (!warnedSimulationError) {
+                warnedSimulationError = true;
+                CarpetLitematicaAiMod.LOGGER.warn("流体模拟异常，已延后重试（{}）：{}",
+                        source.toShortString(), e.toString());
+            }
+            return deferredResult(source);
+        }
         entries.put(source.immutable(), new Entry(fluid, result, false));
         recomputes++;
         return result;
+    }
+
+    private static FluidSimulator.Result deferredResult(BlockPos source) {
+        return new FluidSimulator.Result(false, Set.of(), Map.of(), 0, 1, 0,
+                Set.of(source.immutable()), Set.of(), true);
     }
 
     /** 将变化坐标影响半径内的缓存条目标记为 dirty；不立即重算。 */

@@ -12,8 +12,8 @@
 
 产物：
 
-- `build/libs/carpet_litematica_ai-0.0.9-beta.jar`（发布用）
-- `build/libs/carpet_litematica_ai-0.0.9-beta-sources.jar`
+- `build/libs/carpet_litematica_ai-0.0.10-beta.jar`（发布用）
+- `build/libs/carpet_litematica_ai-0.0.10-beta-sources.jar`
 
 本项目使用 Gradle 9.6.1、Fabric Loom 1.17.21、官方 Mojang 映射 + Parchment 1.21.11:2025.12.20。
 离线构建时 Gradle 需要已经缓存这些依赖；首次联网运行一次 `./gradlew build` 即可。
@@ -223,6 +223,20 @@ src/main/java/dev/carpetlitematicaai/
 - `ServerNavigator` 增加 `ALIGN_CENTER → CLIMB_UP → EXIT_PLATFORM`：先水平对中，再持续按住跳跃并保持向心微调；到达顶层后松开跳跃/潜行、切到出口索引，横向移动到实体平台。下降/上升/待离开任一阶段都不提前判定到达或允许 `PrinterJob` 放置。
 - `PrinterJob.canInteractNow` 与 `ScaffoldManager` 的暂停条件同时覆盖下降、上升、待离开；`fakeplayerPrinterAllowScaffold=false` 只禁止新建临时脚手架，不阻止沿已有脚手架攀爬。
 
+### 10.4 四级脚手架与接入塔
+
+- Level 0 仍由普通寻路承担；只有普通路径失败才进入脚手架分支。
+- Level 1 接入塔：`startAccessToward` 以“楼板/平台边缘可站格”为高度焦点，塔高不超过 `MAX_ACCESS_HEIGHT=16`，基座必须相邻可走；`tryProactiveAccess` 在目标高于脚部 1 格以上且存在已建楼板时主动触发，避免先砌外围墙封住入口。
+- 接入塔跨层：目标仍在建筑上时，先把假人安全放回自建塔顶，再 `extendTowerForAccess` 原地加高到新楼板；`abortActive`/`selectAndStart` 对 `accessTower` 不主动拆塔，任务结束统一清理。
+- Level 2 外侧作业塔沿用 48 格上限；已就位塔通过 `retargetOrExtend` 原地加高。Level 3 用 `isNarrowTowerSite`/窄空间规则拒绝，窄竖井/三面围堵的柱位和基座都不进入脚手架。
+- 目标/柱位失败分别做 60→160→320、100→200→400 tick 退避；静置/偏航/回塔失败不再立即拆整塔。
+
+### 10.5 MSPT 预算与负缓存
+
+- `ServerPathfinder` 单次硬上限 3500；`findPath` 先 1200 低预算，再按需 3500 高预算。每游戏 tick 所有假人共享 12000 节点/8 次搜索；预算耗尽时返回空并置 `lastSearchBudgetLimited`，导航以 `WAITING` 下 tick 继续，基座搜索以“寻路预算耗尽”延后。
+- `PrinterJob` 失败目标按 4×4×4 区域写 80 tick 负缓存；区域外目标仍可试，区域内其他目标跳过；玩家移动 4 格或附近方块变化失效。`selectAndStart` 无候选后 5 tick 再扫。
+- `FluidFlowCache` 每 tick 最多模拟 2 个源，超预算返回 `Result(deferred=true)`，调用方等待而不是误放；模拟异常只警告一次并延后。
+
 ---
 
 ## 11. 补给与材料
@@ -365,7 +379,7 @@ src/main/java/dev/carpetlitematicaai/
 
 ### 16.4 测试辅助文件
 
-- `scripts/make_test_schematics.py`：生成 18 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥、铁轨、告示牌、当层放水、放水顺序/含水/水生植物、9×5×9 协作石墙、3 个高目标的协作脚手架争抢）。
+- `scripts/make_test_schematics.py`：生成 20 个测试投影（小平台、侦测器环、水盆延后、支撑依赖、临时不可达、头顶阻挡、单柱脚手架、成对/活塞、方块实体、补货、跑酷、水平桥、铁轨、告示牌、当层放水、放水顺序/含水/水生植物、9×5×9 协作石墙、3 个高目标的协作脚手架争抢、10×10×21 五层楼板塔、单方块目标）。
 - `scripts/rcon.py`：测试服用的极简 RCON 客户端。
 - `examples/schematics/`：生成好的测试投影。
 
@@ -511,6 +525,23 @@ tp Builder 360 64 1
 - 8 层雪在 1.21.11 的实际碰撞高度是 14/16；测试中假人脚部为 `y=-59.125`。实现把 8 层雪作为完整支撑，并在其上方起塔，保留雪层。
 - 脚手架柱位日志（`预约脚手架柱`）用于核对并发：同列不会出现第二个 owner；其他假人通过等待、改选目标或另选柱位分流。
 - 协作状态（租约、脚手架柱、共享层）只在当前服务器进程内有效，重启后要重新 `join`。
+
+### 16.10 0.0.10-beta 脚手架分级、窄道/深坑与 MSPT 预算回归
+
+环境同 16.5。本轮在 `0.0.9-beta` 基础上修改并实测：
+
+| 测试 | 设置 | 结果 |
+|---|---|---|
+| 高层楼板塔 | `test_highrise`（10×10×21，5 块 10×10 楼板，共 500 目标），单假人，`allowScaffold=true` | 500/500 完成，最终层 HARD=0、SOFT=0；接入塔 5→10→15 格在建塔层原地加高，服务 3 个楼层目标，最终任务结束回收；未出现从地面反复拆搭长塔 |
+| 低矮窄走廊 | 1 格宽、2 格高走廊，目标在走廊另一端；关闭脚手架 | 目标完成，HARD=0、SOFT=0；窄道到达半径收紧并关闭冲刺，未卡在墙角 |
+| 1×1 死坑 | 独立封闭窄道内挖 2 格深 1×1 坑，目标在坑后，走廊两端封闭 | 假人保持在坑上方（y=-60），没有跳入坑；目标延后并报告狭窄空间禁止脚手架，未死等 |
+| 大投影局部不可达 | `test_collab` 160 目标，3 假人；9×9×9 密封石壳覆盖部分目标，内部目标严格超出 4.5 交互距离 | 任务在第 2/5 层阻塞（密封层目标不可达）；MSPT 平均 17.9ms、P95 56.3ms、P99 191.6ms；日志仅 7 条 `DEFERRED_REACH`，无主线程卡死/刷屏；P99 尖峰仍为已知边界 |
+
+说明：
+
+- 接入塔扫描半径为 8 格，确保假人离开塔边后仍能找到自己的接入塔；回塔失败只允许回到自建接入塔顶继续加高。
+- 9×9×9 密封测试中，密封层内多个目标不可达，任务按设计停在当前层并等待清障；该结果用于 MSPT/日志压力，不代表可自动修复不可达区域。
+- 窄道单格宽路径的到达半径 0.30、转角/非满格支撑自动关闭冲刺；2–3 格下落必须 `hasPitEscape` 通过。
 
 ---
 

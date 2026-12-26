@@ -44,6 +44,8 @@ public final class ScaffoldTracker {
     private final Map<BlockPos, TowerRecord> activeTowers = new LinkedHashMap<>();
     private final Map<ColumnKey, Long> lastReleased = new LinkedHashMap<>();
     private final Map<ColumnKey, Integer> recentThrash = new LinkedHashMap<>();
+    private final Map<ColumnKey, Integer> recentFailures = new LinkedHashMap<>();
+    private final Map<ColumnKey, Long> failureCooldownUntil = new LinkedHashMap<>();
     private final List<TowerRecord> releasedTowers = new ArrayList<>();
 
     public TowerRecord onTowerStarted(BlockPos base, BlockPos target, long now) {
@@ -107,6 +109,32 @@ public final class ScaffoldTracker {
     public int thrashCount(BlockPos base) {
         TowerRecord record = activeTowers.get(base);
         return record == null ? 0 : record.thrashCount;
+    }
+
+    /** 同一柱位连续失败后进入指数退避：100 -> 200 -> 400 tick。 */
+    public void onTowerFailure(BlockPos base, long now) {
+        if (base == null) return;
+        ColumnKey key = new ColumnKey(base.getX(), base.getZ());
+        int failures = recentFailures.getOrDefault(key, 0) + 1;
+        recentFailures.put(key, failures);
+        long cooldown = Math.min(400L, 100L << Math.min(failures - 1, 2));
+        failureCooldownUntil.put(key, now + cooldown);
+    }
+
+    public void onTowerSuccess(BlockPos base, long now) {
+        if (base == null) return;
+        ColumnKey key = new ColumnKey(base.getX(), base.getZ());
+        recentFailures.remove(key);
+        failureCooldownUntil.remove(key);
+    }
+
+    public boolean isColumnCoolingDown(int x, int z, long now) {
+        ColumnKey key = new ColumnKey(x, z);
+        Long until = failureCooldownUntil.get(key);
+        if (until == null) return false;
+        if (now < until) return true;
+        failureCooldownUntil.remove(key);
+        return false;
     }
 
     public Set<BlockPos> activeBlocks() {

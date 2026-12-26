@@ -43,6 +43,8 @@ public final class ServerNavigator {
     private Vec3 lastProgressPos;
     private double bestDistance = Double.MAX_VALUE;
     private int failedPathCooldown = 0;
+    private int pathFailureStreak = 0;
+    private boolean lastRecomputeBudgetLimited;
     private String lastFailureReason = "";
     private boolean parkourAirborne;
     private boolean scaffoldDescentActive;
@@ -188,6 +190,7 @@ public final class ServerNavigator {
                     && !ServerPathfinder.isStandable(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()))) {
                 actionPack.stopMovement();
             }
+            actionPack.setSprinting(false);
             return Status.WAITING;
         }
         parkourAirborne = false;
@@ -200,7 +203,9 @@ public final class ServerNavigator {
 
         if (!goal.equals(plannedGoal) || mode != plannedMode || path.isEmpty() || index >= path.size()) {
             if (repathCooldown > 0) return Status.WAITING;
-            if (!recompute(level, goal, mode)) return Status.NO_PATH;
+            if (!recompute(level, goal, mode)) {
+                return lastRecomputeBudgetLimited ? Status.WAITING : Status.NO_PATH;
+            }
         }
 
         Vec3 currentPos = new Vec3(player.getX(), player.getY(), player.getZ());
@@ -217,7 +222,11 @@ public final class ServerNavigator {
         double horizontalSq = dx * dx + dz * dz;
         BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
         int feetY = feet.getY();
-        boolean atNode = horizontalSq <= 0.45 * 0.45 && Math.abs(player.getY() - next.getY()) < 0.6;
+        boolean narrowNow = ServerPathfinder.isNarrowSpace(level, feet)
+                || ServerPathfinder.isNarrowSpace(level, next);
+        double arriveRadius = narrowNow ? 0.30 : 0.45;
+        boolean atNode = horizontalSq <= arriveRadius * arriveRadius
+                && Math.abs(player.getY() - next.getY()) < 0.6;
         if (atNode) {
             if (isArrived(level, goal, mode)) {
                 lastFailureReason = "";
@@ -226,7 +235,9 @@ public final class ServerNavigator {
             }
             index++;
             if (index >= path.size()) {
-                if (!recompute(level, goal, mode)) return Status.NO_PATH;
+                if (!recompute(level, goal, mode)) {
+                    return lastRecomputeBudgetLimited ? Status.WAITING : Status.NO_PATH;
+                }
                 if (path.isEmpty()) return Status.WAITING;
             }
             next = path.get(Math.min(index, path.size() - 1));
@@ -255,10 +266,13 @@ public final class ServerNavigator {
             stopMovementOnly();
             stuckRepaths++;
             repathCooldown = 0;
-            if (stuckRepaths > MAX_STUCK_REPATHS || !recompute(level, goal, mode)) {
+            if (stuckRepaths > MAX_STUCK_REPATHS) {
                 lastFailureReason = "头顶受阻，无法起跳绕行";
                 stop();
                 return Status.NO_PATH;
+            }
+            if (!recompute(level, goal, mode)) {
+                return lastRecomputeBudgetLimited ? Status.WAITING : Status.NO_PATH;
             }
             return Status.MOVING;
         }
@@ -282,20 +296,35 @@ public final class ServerNavigator {
             noMoveTicks = 0;
             stuckTicks = 0;
             stuckRepaths++;
-            if (stuckRepaths > MAX_STUCK_REPATHS || !recompute(level, goal, mode)) {
+            if (stuckRepaths > MAX_STUCK_REPATHS) {
                 lastFailureReason = !ServerPathfinder.isHeadClearForJump(level, feet)
                         ? "头顶受阻/暂时不可达"
                         : "移动受阻/位移停滞";
                 stop();
                 return Status.NO_PATH;
             }
+            if (!recompute(level, goal, mode)) {
+                return lastRecomputeBudgetLimited ? Status.WAITING : Status.NO_PATH;
+            }
             return Status.MOVING;
         }
 
+        boolean corner = false;
+        if (previous != null) {
+            int pdx = feet.getX() - previous.getX();
+            int pdz = feet.getZ() - previous.getZ();
+            int ndx = next.getX() - feet.getX();
+            int ndz = next.getZ() - feet.getZ();
+            corner = (pdx != 0 || pdz != 0) && (ndx != 0 || ndz != 0) && pdx * ndx + pdz * ndz == 0;
+        }
+        boolean nonFullSupport = !level.getBlockState(feet.below())
+                .isCollisionShapeFullBlock(level, feet.below())
+                || !level.getBlockState(next.below()).isCollisionShapeFullBlock(level, next.below());
+        boolean slow = needsJump || narrowNow || corner || nonFullSupport;
         actionPack.lookAt(new Vec3(next.getX() + 0.5, next.getY() + 1.0, next.getZ() + 0.5));
-        actionPack.setForward(1.0f);
+        actionPack.setForward(slow ? 0.75f : 1.0f);
         actionPack.setStrafing(0.0f);
-        actionPack.setSprinting(true);
+        actionPack.setSprinting(!slow);
         actionPack.setSneaking(false);
         if (needsParkourJump && player.onGround()) {
             double threshold = parkourGap + 0.8;
@@ -633,7 +662,29 @@ public final class ServerNavigator {
                 <= ServerPathfinder.INTERACT_REACH * ServerPathfinder.INTERACT_REACH;
     }
 
+    /**
+     * 脚手架起跳前低速回到柱中心；返回 true 表示已对齐。只修正水平输入，不改变跳跃状态。
+     */
+    public boolean centerOnColumn(ServerLevel level, int x, int z) {
+        double centerX = x + 0.5;
+        double centerZ = z + 0.5;
+        double dx = player.getX() - centerX;
+        double dz = player.getZ() - centerZ;
+        double horizontalSq = dx * dx + dz * dz;
+        actionPack.setSneaking(false);
+        actionPack.setSprinting(false);
+        actionPack.setStrafing(0.0f);
+        if (horizontalSq <= 0.25 * 0.25) {
+            actionPack.setForward(0.0f);
+            return true;
+        }
+        actionPack.lookAt(new Vec3(centerX, player.getEyeY(), centerZ));
+        actionPack.setForward((float) Math.min(0.55, Math.sqrt(horizontalSq) * 2.0 + 0.08));
+        return false;
+    }
+
     private boolean recompute(ServerLevel level, BlockPos goal, Mode mode) {
+        lastRecomputeBudgetLimited = false;
         if (repathCooldown > 0) return false;
         BlockPos start = resolveStartFeet(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()));
         if (start == null) {
@@ -653,8 +704,13 @@ public final class ServerNavigator {
             plannedMode = mode;
             path = List.of();
             index = 0;
-            failedPathCooldown = 20;
-            if (lastFailureReason.isBlank()) {
+            if (ServerPathfinder.lastSearchBudgetLimited()) {
+                lastRecomputeBudgetLimited = true;
+                failedPathCooldown = 2;
+                lastFailureReason = "寻路预算耗尽，稍后重试";
+            } else {
+                pathFailureStreak = Math.min(pathFailureStreak + 1, 4);
+                failedPathCooldown = Math.min(80, 20 << Math.min(pathFailureStreak - 1, 2));
                 lastFailureReason = !ServerPathfinder.isHeadClearForJump(level, start)
                         ? "头顶受阻/暂时不可达"
                         : "寻路无可达路径";
@@ -672,6 +728,7 @@ public final class ServerNavigator {
         bestDistance = Double.MAX_VALUE;
         repathCooldown = 5;
         lastFailureReason = "";
+        pathFailureStreak = 0;
         return true;
     }
 
