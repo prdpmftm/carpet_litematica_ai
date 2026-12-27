@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.0.24-beta
+
+### 修复
+
+- **修复高层存在延后流体 + 就位脚手架时 `handleNoCandidate()` 被主动接入提前截断导致卡层**：
+  - `handleNoCandidate()` 的主动接入塔维护原先遍历所有 `waitReasons`（包括数百个延后流体、流动水与侦测器等 `SOFT` 等待项），在已有就位脚手架时不断命中 `tryProactiveAccess()` 并提前返回，永远无法进入本层流体门禁与升层逻辑。现严格限定仅对真正“暂时不可达（`DEFERRED_REACH`）”或阻塞目标触发主动接入维护。
+- **修复空闲状态下残留 `scaffoldExitRequired` 导致脚手架回收互锁**：
+  - `requestScaffoldTeardown()` 在当前已无任何活跃移动目标时，会自动清理 `ServerNavigator` 残留的离塔标志位，防止脚手架一直停留在“就位”状态卡住升层。
+- **修复多层侦测器链（含跨层侦测器与流体围堵交互）卡死当前层**：
+  - `canSkipForLayerAdvance()` 新增沿侦测器链传递判定的 `observerDependsOnUpperLayer()`，整条最终指向更高层方块的侦测器链都会正常放行升层并在上层完成后按序回填；`blockLayerForCurrentFluid()` 同步通过 `isBlockerDeferredToUpperLayer()` 跳过此类上层依赖的侦测器/附着方块围堵。
+- **增强 `/fakeplayerprint status` 卡层诊断**：
+  - 运行状态输出新增「当前目标」与「层推进」状态行，可直接显示正在等待的队友、脚手架阶段或层屏障原因。
+
 ## 0.0.23-beta
 
 ### 修复
