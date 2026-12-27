@@ -224,6 +224,7 @@ public final class PrinterJob {
     private String collabWaitingFor = "";
     private long collabWaitingSince;
     private String collabYieldReason = "";
+    private String layerGateNote = "";
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip) {
@@ -399,14 +400,31 @@ public final class PrinterJob {
         if (message.contains("流体依赖上层") || message.contains("流体依赖跨层")) return true;
         if (message.contains("铁轨形状受跨层") || message.contains("铁轨形状暂被邻居改写")) return true;
         if (message.contains("侦测器等待面前的方块就位")) {
-            BlockPos front = redstone.frontDependency(rel);
-            return front != null && front.getY() > layer;
+            return observerDependsOnUpperLayer(rel, layer);
         }
         if (message.contains("等待水域先形成")) return true;
         if (message.contains("等待支撑/相邻方块就位")
                 || message.contains("等待告示牌支撑方块就位")
                 || message.contains("等待铁轨坡道高端方块就位")) {
             return supportDependsOnUpperLayer(schematic.toWorld(anchor, target), layer);
+        }
+        return false;
+    }
+
+    /**
+     * 沿侦测器前向依赖链传递判断：若当前侦测器直接或经由同层/下层侦测器链最终依赖更高层（Y > layer）的方块，
+     * 则允许本层放行升层并在上层完成后自动按序回填整条侦测器链。
+     */
+    private boolean observerDependsOnUpperLayer(BlockPos rel, int layer) {
+        Set<BlockPos> visited = new HashSet<>();
+        BlockPos cur = rel;
+        while (cur != null && visited.add(cur)) {
+            if (!redstone.isObserver(cur) || redstone.isCycleObserver(cur)) return false;
+            BlockPos front = redstone.frontDependency(cur);
+            if (front == null) return false;
+            if (front.getY() > layer) return true;
+            if (frontReady(front)) return false;
+            cur = front;
         }
         return false;
     }
@@ -1579,9 +1597,14 @@ public final class PrinterJob {
     }
 
     private void requestScaffoldTeardown() {
-        if (navigator != null
-                && (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()
-                || navigator.isScaffoldingExitRequired())) return;
+        if (navigator != null) {
+            if (navigator.isScaffoldingDescending() || navigator.isScaffoldingAscending()) return;
+            if (navigator.isScaffoldingExitRequired()) {
+                if (activeTarget != null || activeClearTarget != null || escapeDigTarget != null) return;
+                // 当前已无任何移动目标，清理残留的离塔标志以解除脚手架回收互锁
+                navigator.stop();
+            }
+        }
         scaffolds.requestTeardown();
     }
 
@@ -3290,7 +3313,7 @@ public final class PrinterJob {
             for (BlockPos blocker : result.blockerPositions()) {
                 if (blocker.getY() <= layerWorldY) {
                     BlockPos blockerRel = schematic.toRelative(anchor, blocker);
-                    if (blockerRel != null && canSkipForLayerAdvance(blockerRel, currentLayer)) {
+                    if (isBlockerDeferredToUpperLayer(blockerRel, currentLayer)) {
                         continue;
                     }
                     blockerThisOrLower = blocker;
@@ -3355,7 +3378,7 @@ public final class PrinterJob {
                 for (BlockPos blocker : wlResult.blockerPositions()) {
                     if (blocker.getY() <= layerWorldY) {
                         BlockPos blockerRel = schematic.toRelative(anchor, blocker);
-                        if (blockerRel != null && canSkipForLayerAdvance(blockerRel, currentLayer)) {
+                        if (isBlockerDeferredToUpperLayer(blockerRel, currentLayer)) {
                             continue;
                         }
                         blockerThisOrLower = blocker;
@@ -3408,6 +3431,21 @@ public final class PrinterJob {
         return false;
     }
 
+    private boolean isBlockerDeferredToUpperLayer(BlockPos blockerRel, int layer) {
+        if (blockerRel == null) return false;
+        if (canSkipForLayerAdvance(blockerRel, layer)) return true;
+        if (redstone.isObserver(blockerRel) && observerDependsOnUpperLayer(blockerRel, layer)) return true;
+        BlockTarget target = schematic.targets().get(blockerRel);
+        if (target != null && target.state() != null && needsSupportCheck(target)) {
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (level.isLoaded(world) && !target.state().canSurvive(level, world)
+                    && supportDependsOnUpperLayer(world, layer)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Set<BlockPos> collectWaterReachThroughLayer(int layerWorldY) {
         Set<BlockPos> reach = new HashSet<>();
         for (BlockTarget target : schematic.targets().values()) {
@@ -3430,29 +3468,39 @@ public final class PrinterJob {
         pruneResolvedWaits();
         BuildOrder order = buildOrder();
         if (PrinterSettings.allowScaffold() && !scaffolds.isTearingDown()) {
-            // 本层目标都被延后时，仍要主动维护接入塔；否则塔顶会停在低层，
-            // 下一层目标只能反复延后而永远等不到新的接入。
-            for (BlockPos rel : waitReasons.keySet()) {
+            // 仅对真正因“暂时不可达（DEFERRED_REACH）”或阻塞的目标维护接入塔；
+            // 绝不对延后流体/流动水/侦测器等 SOFT 等待项反复触发主动接入，防止截断本层推进！
+            for (Map.Entry<BlockPos, WaitInfo> entry : waitReasons.entrySet()) {
+                if (entry.getValue().kind() != WaitKind.DEFERRED_REACH) continue;
+                BlockPos rel = entry.getKey();
                 BlockTarget target = schematic.targets().get(rel);
                 if (target == null || !scopedTargets.contains(rel)) continue;
                 BlockPos world = schematic.toWorld(anchor, target);
                 if (world.getY() <= player.blockPosition().getY() + 1) continue;
-                if (tryProactiveAccess(rel, player, world)) return;
+                if (tryProactiveAccess(rel, player, world)) {
+                    layerGateNote = "维护高层接入塔（目标 " + world.toShortString() + "）";
+                    return;
+                }
             }
             for (BlockPos rel : blockingIssues.keySet()) {
                 BlockTarget target = schematic.targets().get(rel);
                 if (target == null || !scopedTargets.contains(rel)) continue;
                 BlockPos world = schematic.toWorld(anchor, target);
                 if (world.getY() <= player.blockPosition().getY() + 1) continue;
-                if (tryProactiveAccess(rel, player, world)) return;
+                if (tryProactiveAccess(rel, player, world)) {
+                    layerGateNote = "维护高层接入塔（阻塞目标 " + world.toShortString() + "）";
+                    return;
+                }
             }
         }
         if (scaffolds.hasPlan()) {
             if (!scaffolds.isReady()) {
+                layerGateNote = "脚手架" + scaffoldPhaseName() + "中";
                 scaffolds.tick(level, player, navigator);
                 return;
             }
             if (finalizing) {
+                layerGateNote = "收尾前回收脚手架";
                 requestScaffoldTeardown();
                 return;
             }
@@ -3460,19 +3508,35 @@ public final class PrinterJob {
                     && order.usesLayers() && !finalizing;
             if (!canAdvanceLayerWithScaffold) {
                 // 选择阶段没有找到可复用目标：保留窗口结束后立即回收脚手架，避免一直卡住无法推进层。
-                if (tickCount < scaffoldHoldUntil) return;
+                if (tickCount < scaffoldHoldUntil) {
+                    layerGateNote = "脚手架保留窗口等待";
+                    return;
+                }
+                layerGateNote = "请求回收旧脚手架";
                 requestScaffoldTeardown();
                 return;
             }
         }
         // 仅在 selectAndStart 本 tick 因节流跳过（未实际扫描）时才跳过逐层校验，绝不在真正扫出空候选后永远卡死
         if (!finalizing && lastSelectWasThrottled) return;
-        if (hasBlockingHardWait()) return;
-        if (!blockingIssues.isEmpty()) return;
-        if (!railCheckDue.isEmpty()) return;
+        if (hasBlockingHardWait()) {
+            layerGateNote = "等待本层 HARD 等待项（缺料/权限/区块）";
+            return;
+        }
+        if (!blockingIssues.isEmpty()) {
+            layerGateNote = "存在 " + blockingIssues.size() + " 个当前层阻塞项";
+            return;
+        }
+        if (!railCheckDue.isEmpty()) {
+            layerGateNote = "等待 " + railCheckDue.size() + " 个铁轨形状复查";
+            return;
+        }
         // 延后目标可能只是需要等冷却结束后重试。只要还有可重试的延后项，就不要提前进入
         // 逐层校验或最终校验，否则冷却尚未结束就会把暂时不可达误判成永久失败。
-        if (hasPendingDeferredRetry()) return;
+        if (hasPendingDeferredRetry()) {
+            layerGateNote = "等待本层暂时不可达目标冷却重试";
+            return;
+        }
 
         if (!order.usesLayers()) {
             if (finalizing) {
@@ -3502,12 +3566,14 @@ public final class PrinterJob {
             for (PrinterJob member : collab.members().values()) {
                 if (member == this || member.state() != State.RUNNING) continue;
                 if (member.restockItem != null) {
+                    layerGateNote = "等待队友 " + member.playerName() + " 补货";
                     layerVerifyFailures = 0;
                     verifyAfterTick = tickCount + 10;
                     return;
                 }
                 BlockPos active = member.activeTarget();
                 if (active != null && active.getY() <= currentLayer && member.isCollabAvailable()) {
+                    layerGateNote = "等待队友 " + member.playerName() + " 施工 " + active.toShortString();
                     layerVerifyFailures = 0;
                     verifyAfterTick = tickCount + 10;
                     return;
@@ -3515,7 +3581,10 @@ public final class PrinterJob {
             }
         }
 
-        if (blockLayerForCurrentFluid(anchor.getY() + currentLayer)) return;
+        if (blockLayerForCurrentFluid(anchor.getY() + currentLayer)) {
+            layerGateNote = fluidLayerNote.isBlank() ? "本层流体门禁等待" : fluidLayerNote;
+            return;
+        }
 
         if (!PrinterSettings.verifyEachLayer()) {
             advanceLayer();
@@ -3561,11 +3630,13 @@ public final class PrinterJob {
                 }
             }
             if (anyLeasedByOther) {
+                layerGateNote = "等待队友释放本层剩余 " + hard + " 格租约";
                 layerVerifyFailures = 0;
                 verifyAfterTick = tickCount + 10;
                 return;
             }
             if (wokeAny) {
+                layerGateNote = "已唤醒本层延后目标重试";
                 negativeReach.clear();
                 nextSelectionScanTick = tickCount;
                 verifyAfterTick = tickCount + 10;
@@ -3596,6 +3667,7 @@ public final class PrinterJob {
                 advanceLayer();
                 return;
             }
+            layerGateNote = "本层逐层校验剩余 HARD=" + hard + "（第 " + (layerVerifyFailures + 1) + " 次复核）";
             layerVerifyFailures++;
             verifyAfterTick = tickCount + 6;
             return;
@@ -3607,10 +3679,12 @@ public final class PrinterJob {
     private void advanceLayer() {
         if (collab != null && buildOrder().usesLayers()) {
             if (!collab.tryAdvanceLayer(this, currentLayer)) {
+                layerGateNote = "等待协作层屏障放行（HARD=" + collab.lastBarrierHard() + "）";
                 verifyAfterTick = tickCount + 10;
                 return;
             }
         }
+        layerGateNote = "";
         scaffoldRetainedForNextLayer = false;
         fluidLayerNote = "";
         if (currentLayer >= lastScopedLayer) {
@@ -3937,6 +4011,13 @@ public final class PrinterJob {
                         ? "约 " + ProgressEstimator.formatDuration(remaining / hudSpeed)
                         : "--";
                 lines.add("速度：" + speedText + "，剩余：" + etaText);
+            }
+            if (activeTarget != null) {
+                BlockPos activeWorld = activeWorldTarget();
+                lines.add("当前目标：" + activeTarget.toShortString()
+                        + (activeWorld == null ? "" : "（世界 " + activeWorld.toShortString() + "）"));
+            } else if (!layerGateNote.isBlank() && !preClearing) {
+                lines.add("层推进：" + layerGateNote);
             }
             if (regionClip != null) {
                 lines.add("子区域：" + regionClip.describeLocal() + "，目标 " + scopedTotal
