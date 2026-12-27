@@ -59,8 +59,9 @@
 | `/fpgo [假人]` / `/fpclear [假人]` | 站在 Litematica 投影范围内直接一键启动打印或挖掘清场（自动同步旋转/镜像） |
 | `/fpui` / `/fakeplayerprintui` | 打开客户端仿 Litematica 快捷控制面板（需客户端安装） |
 | `/fakeplayerprint load <file>` | 加载投影（支持 Tab 补全、中文、空格与子目录） |
-| `/fakeplayerprint start <假人> [x y z]` | 按选区或指定坐标（投影最小角）启动打印（可自动先预清空气区） |
-| `/fakeplayerprint clear <假人> [x y z]` | 独立启动自上而下挖掘清场（投影空气区或 `pos1/pos2` 选区） |
+| `/fakeplayerprint start <假人> [x y z]` | 按选区或指定坐标（投影最小角）启动打印（可自动先预清场地） |
+| `/fakeplayerprint clear <假人> [x y z]` | 独立启动自上而下挖掘清场（投影空气/错位区或 `pos1/pos2` 选区） |
+| `/fakeplayerprint place / placeclear <假人> <x> <y> <z> <旋转> <镜像> <file>` | 一步加载并按指定坐标、旋转与镜像启动打印/清场（`/fpgo` 底层指令） |
 | `/fakeplayerprint join <假人> <主假人>` | 加入主假人的多假人协作打印或挖掘清场任务 |
 | `/fakeplayerprint pause / resume / stop <假人>` | 暂停、恢复（支持重启后读档恢复）或停止并清理脚手架 |
 | `/fakeplayerprint status [假人]` | 查看全局或单个假人的进度、等待/阻塞项与协作状态 |
@@ -75,7 +76,7 @@
 
 ## ⚙️ Carpet 规则（`litematica_ai` 分类）
 
-常用修改示例：`/carpet fakeplayerPrinterAllowFluid true`、`/carpet fakeplayerPrinterBuildOrder NEAREST_FIRST`。
+常用修改示例：`/carpet fakeplayerPrinterAllowFluid true`、`/carpet fakeplayerPrinterPreClearAir false`。
 
 <details>
 <summary>展开全部 24 项 Carpet 规则与默认值</summary>
@@ -86,7 +87,7 @@
 | `fakeplayerPrinterAllowMove` | `true` | 允许行走、跳跃与前往补给点/脚手架 |
 | `fakeplayerPrinterAllowPlace` | `true` | 允许放置方块 |
 | `fakeplayerPrinterAllowBreak` | `true` | 允许破坏错误占位方块与挖掘清场 |
-| `fakeplayerPrinterPreClearAir` | `true` | 打印前自动由上至下清理投影空气区原有方块 |
+| `fakeplayerPrinterPreClearAir` | `true` | 打印前自动由上至下清理投影内空气区与错位方块（保留已正确方块，含多轮扫尾） |
 | `fakeplayerPrinterAutoDigEscape` | `true` | 寻路受阻或被困时自动挖除障碍非投影方块 |
 | `fakeplayerPrinterRealisticMining` | `true` | 生存拟真挖掘（自动切最优工具、渐进破坏、扣耐久、满包/低耐久暂停） |
 | `fakeplayerPrinterToolMinDurability` | `5` | 工具低耐久保护阈值（剩余耐久 ≤ 该值时停止使用并暂停提示） |
@@ -113,9 +114,11 @@
 
 ## ❓ 常见问题
 
-- **为什么不放水/岩浆？** 默认 `fakeplayerPrinterAllowFluid=false`，需手动设为 `true`；若围堵方块尚未建成，任务会自动延后直到围堵到位。
+- **怎么免选点直接按投影模组位置开始？** 用 Litematica 放置好投影后，直接走进投影范围（或边缘 2 格内），输入 `/fpgo [假人]`（或 `/fpclear [假人]`），也可打开 `/fpui` 点击「投影内启动 / 投影内清场」；会自动同步文件名、坐标、旋转与镜像。
+- **挖掘清场时假人暂停了怎么办？** 开启生存拟真挖掘（`fakeplayerPrinterRealisticMining=true`）时，工具剩余耐久 `≤ 5`、缺少必需工具或主背包 36 格已满会自动暂停并广播提示；清理背包或补充工具后执行 `/fakeplayerprint resume <假人>`（或在 `/fpui` 点「继续任务」）即可恢复。
+- **为什么不放水/岩浆？** 默认 `fakeplayerPrinterAllowFluid=false`，需手动设为 `true`；含水方块会先干放本体，开启流体权限后再安全水化。
 - **假人提示缺料停在当前层？** 生存假人需要背包或补给点中有对应方块（搭高还需要 `minecraft:scaffolding`）；设置补给点后会自动取料。
-- **多人服里为什么找不到投影？** 投影由**服务端**读取，请将 `.litematic` 放在服务端的 `schematics/` 目录（客户端快捷面板的「投影选择」页展示的是客户端本地目录，联机时请保持两边文件名一致）。
+- **多人服里为什么找不到投影？** 投影由**服务端**读取，请将 `.litematic` 放在服务端的 `schematics/` 目录（使用 `/fpgo` 或客户端快捷面板时，请保持客户端与服务端 `schematics/` 下的相对路径一致）。
 - **下载哪个 jar？** 游戏游玩请下载 `carpet_litematica_ai-<版本>.jar`，不要把 `-sources.jar` 放入 `mods/`。
 
 ---
