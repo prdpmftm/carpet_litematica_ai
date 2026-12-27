@@ -203,14 +203,18 @@ public final class FluidSimulator {
 
         boolean currentPassable = current.isAir() || current.canBeReplaced(fluid)
                 || sameFluid(fluid, currentFluid);
-        boolean currentFragile = isFragile(current, fluid);
-        if (!currentPassable && !currentFragile) return false;
-
         BlockPos rel = schematic.toRelative(anchor, pos);
         BlockTarget planned = rel == null ? null : schematic.targets().get(rel);
         if (planned != null && !targetScope.test(planned.relativePos())) {
             planned = null;
         }
+        // 雪地群系自然飘落的 1 层薄雪（且投影本身不要求放雪）可被水流直接冲走，不应视作红石等易碎设施阻塞放水
+        boolean naturalThinSnow = dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(current)
+                && (planned == null || planned.state() == null
+                || !planned.state().is(net.minecraft.world.level.block.Blocks.SNOW));
+        boolean currentFragile = !naturalThinSnow && isFragile(current, fluid);
+        if (!currentPassable && !currentFragile) return false;
+
         if (planned == null) {
             spill[0]++;
             if (currentFragile) {
@@ -221,7 +225,7 @@ public final class FluidSimulator {
             }
             return true;
         }
-        if (currentFragile) {
+        if (currentFragile && !planned.fluid()) {
             fragiles[0]++;
             hazards.putIfAbsent(pos, "会冲毁当前已有的易碎方块 " + ItemResolver.blockId(current.getBlock()));
         }

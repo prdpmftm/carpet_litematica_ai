@@ -44,6 +44,8 @@ public final class CollabTaskContext {
     private int sharedClearLayer;
     private final int clearMinY;
     private final int clearMaxY;
+    private int collabClearSweepPass = 0;
+    private int collabClearMinedAtPassStart = 0;
     private final Map<Integer, Map<BlockPos, String>> preferredByLayer = new HashMap<>();
     private String preferredSignature = "";
     private int lastBarrierHard;
@@ -286,7 +288,12 @@ public final class CollabTaskContext {
         return true;
     }
 
-    /** 协作预清理自上而下层屏障：确认无队友仍在当前清理层施工后统一下移一层或结束清场。 */
+    /**
+     * 协作预清理自上而下层屏障：
+     * 1) 确认无队友仍在当前或更高清理层施工；
+     * 2) 真实世界复核当前层不存在任何未被全员延后的待清方块，绝不因某假人先清完自己分区而提前降层漏挖；
+     * 3) 到底层后自动执行全区域自顶向下多轮扫尾（最多 6 轮），清净高处残留/塌方方块后再结束清场。
+     */
     public boolean tryAdvanceClearLayer(PrinterJob requester, int layer) {
         if (!preClearing || layer > sharedClearLayer) return true;
         if (layer < sharedClearLayer) return false;
@@ -296,12 +303,36 @@ public final class CollabTaskContext {
             if (activeClear != null && activeClear.getY() >= layer) {
                 return false;
             }
+            if (member.clearLayer() > layer) {
+                return false;
+            }
+        }
+        if (requester.hasUnresolvedClearBlockInLayer(layer, this)) {
+            return false;
         }
         if (layer > clearMinY) {
             sharedClearLayer = layer - 1;
-        } else {
-            preClearing = false;
+            return true;
         }
+        int totalMined = 0;
+        for (PrinterJob member : members.values()) {
+            totalMined += member.clearMinedCount();
+        }
+        int highestRemaining = requester.findHighestRemainingClearLayer();
+        if (highestRemaining >= clearMinY && collabClearSweepPass < 6
+                && (collabClearSweepPass == 0 || totalMined > collabClearMinedAtPassStart)) {
+            collabClearSweepPass++;
+            collabClearMinedAtPassStart = totalMined;
+            sharedClearLayer = highestRemaining;
+            for (PrinterJob member : members.values()) {
+                member.resetClearSweepPass(highestRemaining);
+            }
+            dev.carpetlitematicaai.CarpetLitematicaAiMod.LOGGER.info(
+                    "协作组第 {} 轮清场扫尾：检测到 Y={} 仍有残留方块，全员自上而下继续清理",
+                    collabClearSweepPass, anchor.getY() + highestRemaining);
+            return true;
+        }
+        preClearing = false;
         return true;
     }
 
