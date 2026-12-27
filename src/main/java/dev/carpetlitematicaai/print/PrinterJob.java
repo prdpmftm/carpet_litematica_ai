@@ -1006,7 +1006,7 @@ public final class PrinterJob {
 
             boolean fluidFlowObstacle = false;
             if (target.fluidSource()) {
-                satisfied = actual == target.state() && actual.getFluidState().isSource();
+                satisfied = FluidTargets.isFluidSourceSatisfied(target.state(), actual);
             } else if (target.fluidFlow()) {
                 FluidState expectedFluid = target.state().getFluidState();
                 if (!actual.getFluidState().isEmpty()
@@ -1400,8 +1400,8 @@ public final class PrinterJob {
     }
 
     /**
-     * Level 1 接入点：在假人附近的已建投影表面（含已建出的浮空层顶面）上，找最接近目标层的可行走格。
-     * 只做局部扫描，真正的可达性/基座搜索交给 ScaffoldManager 的预算化 A*。
+     * Level 1 接入点：在假人附近的已建投影表面（含已建出的浮空层顶面）上，
+     * 筛选真正临近竖直空气井的平台边缘可行走格（跳过四周全被楼板封死的中心内格，避免假人被困在浮空层下方）。
      */
     private List<BlockPos> findAccessCandidates(ServerPlayer player, BlockPos targetWorld, boolean sameLevelOnly) {
         BlockPos feet = player.blockPosition();
@@ -1410,8 +1410,8 @@ public final class PrinterJob {
         int maxY = Math.min(feet.getY() + ScaffoldManager.MAX_TOWER_HEIGHT, targetWorld.getY() + 1);
         if (minY > maxY) return List.of();
         List<BlockPos> candidates = new ArrayList<>();
-        for (int dx = -8; dx <= 8; dx++) {
-            for (int dz = -8; dz <= 8; dz++) {
+        for (int dx = -14; dx <= 14; dx++) {
+            for (int dz = -14; dz <= 14; dz++) {
                 for (int y = minY; y <= maxY; y++) {
                     BlockPos cell = new BlockPos(feet.getX() + dx, y, feet.getZ() + dz);
                     if (cell.equals(targetWorld) || cell.equals(feet)) continue;
@@ -1420,11 +1420,12 @@ public final class PrinterJob {
                     if (!ServerPathfinder.isStandable(level, cell)) continue;
                     if (ServerPathfinder.isNarrowTowerSite(level, cell)) continue;
                     if (!isAccessSupport(cell.below())) continue;
+                    if (!hasOpenAccessShaft(cell, feet.getY())) continue;
                     candidates.add(cell.immutable());
                 }
             }
         }
-        // 优先选择最接近目标层高度的楼板接入点（高楼层优先），避免一直停留在 2~3 层或浮空层下方不往上爬
+        // 优先选择最接近目标层高度的楼板边缘接入点（高楼层优先），让被困在浮空层下的假人迅速走到边缘登顶
         candidates.sort((a, b) -> {
             int cmp = Integer.compare(Math.abs(targetWorld.getY() - a.getY()),
                     Math.abs(targetWorld.getY() - b.getY()));
@@ -1434,6 +1435,39 @@ public final class PrinterJob {
             return Double.compare(a.distSqr(feet), b.distSqr(feet));
         });
         return candidates;
+    }
+
+    /** 检查接入点四侧是否存在畅通的竖直空气井并能直达下方可站立基座，过滤掉平台中心无法搭塔的格。 */
+    private boolean hasOpenAccessShaft(BlockPos accessFeet, int playerFeetY) {
+        int minBaseY = Math.max(level.getMinY() + 1,
+                Math.min(playerFeetY - 2, accessFeet.getY() - ScaffoldManager.MAX_TOWER_HEIGHT));
+        int topClearY = accessFeet.getY() + 2;
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            int sx = accessFeet.getX() + dir.getStepX();
+            int sz = accessFeet.getZ() + dir.getStepZ();
+            boolean clearTop = true;
+            for (int y = accessFeet.getY(); y <= topClearY; y++) {
+                BlockPos p = new BlockPos(sx, y, sz);
+                if (!level.isLoaded(p) || !level.getBlockState(p).isAir()) {
+                    clearTop = false;
+                    break;
+                }
+            }
+            if (!clearTop) continue;
+            for (int y = accessFeet.getY() - 1; y >= minBaseY; y--) {
+                BlockPos p = new BlockPos(sx, y, sz);
+                if (!level.isLoaded(p)) break;
+                BlockState state = level.getBlockState(p);
+                if (ServerPathfinder.isStandable(level, p)) {
+                    return true;
+                }
+                if (!state.isAir()
+                        && !dev.carpetlitematicaai.movement.ScaffoldSupport.isReplaceableForScaffold(state)) {
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isAccessSupport(BlockPos support) {
@@ -1524,7 +1558,7 @@ public final class PrinterJob {
         java.util.function.Predicate<BlockPos> relaxed = relaxedScaffoldForbidden(world);
         int tried = 0;
         for (BlockPos accessFeet : candidates) {
-            if (tried++ >= 4) break;
+            if (tried++ >= 6) break;
             if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet, strict)
                     || (!ServerPathfinder.lastSearchBudgetLimited()
                     && scaffolds.startAccessToward(level, player, navigator, world, accessFeet, relaxed))) {
@@ -1602,7 +1636,7 @@ public final class PrinterJob {
                     && FluidTargets.sameFluid(actual.getFluidState(), front.state().getFluidState());
         }
         if (front.fluidSource()) {
-            return actual == front.state() && actual.getFluidState().isSource();
+            return FluidTargets.isFluidSourceSatisfied(front.state(), actual);
         }
         return LayerVerifier.check(level, schematic, anchor, front) == null;
     }
@@ -1989,7 +2023,7 @@ public final class PrinterJob {
                     }
                     int triedAccess = 0;
                     for (BlockPos accessFeet : accessCandidates) {
-                        if (triedAccess++ >= 2) break;
+                        if (triedAccess++ >= 4) break;
                         if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet, strict)
                                 || (!ServerPathfinder.lastSearchBudgetLimited()
                                 && scaffolds.startAccessToward(level, player, navigator, world, accessFeet, relaxed))) {
@@ -2139,7 +2173,7 @@ public final class PrinterJob {
 
     private boolean isTargetSatisfied(BlockTarget target, BlockPos world, BlockState actual) {
         if (target.fluidSource()) {
-            return actual == target.state() && actual.getFluidState().isSource();
+            return FluidTargets.isFluidSourceSatisfied(target.state(), actual);
         }
         if (target.fluidFlow()) {
             return !actual.getFluidState().isEmpty()
@@ -2947,6 +2981,9 @@ public final class PrinterJob {
 
     private static BlockState placementState(BlockTarget target, WaterloggedPlacement.Phase phase) {
         BlockState state = target.state();
+        if (state != null && FluidTargets.isBubbleColumn(state)) {
+            return Blocks.WATER.defaultBlockState();
+        }
         if (state != null && target.preprocessedPistonExtended()
                 && state.hasProperty(PistonBaseBlock.EXTENDED)) {
             state = state.setValue(PistonBaseBlock.EXTENDED, false);
@@ -3188,7 +3225,7 @@ public final class PrinterJob {
             BlockState actual = level.getBlockState(world);
             if (target.fluidSource()) {
                 if ((target.primaryItem() == item || target.extraItem() == item)
-                        && !(actual == target.state() && actual.getFluidState().isSource())) {
+                        && !(FluidTargets.isFluidSourceSatisfied(target.state(), actual))) {
                     count++;
                 }
             } else if (target.fluidFlow()) {
@@ -3233,7 +3270,7 @@ public final class PrinterJob {
                 return true;
             }
             BlockState actual = level.getBlockState(world);
-            if (actual == target.state() && actual.getFluidState().isSource()) continue;
+            if (FluidTargets.isFluidSourceSatisfied(target.state(), actual)) continue;
 
             FluidSimulator.Result result = fluidCache.get(level, target.state(), world, schematic, anchor,
                     relPos -> scopedTargets.contains(relPos));
@@ -4058,7 +4095,7 @@ public final class PrinterJob {
             }
             BlockState actual = level.getBlockState(world);
             if (target.fluidSource()) {
-                if (!(actual == target.state() && actual.getFluidState().isSource())) addNeeds(need, target);
+                if (!(FluidTargets.isFluidSourceSatisfied(target.state(), actual))) addNeeds(need, target);
             } else {
                 Mismatch mismatch = LayerVerifier.check(level, schematic, anchor, target);
                 if (mismatch != null && mismatch.kind() == Mismatch.Kind.HARD) {

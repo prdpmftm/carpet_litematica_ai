@@ -105,7 +105,7 @@ public final class LayerVerifier {
         }
 
         if (target.fluidSource()) {
-            if (actual == expected) return null;
+            if (FluidTargets.isFluidSourceSatisfied(expected, actual)) return null;
             return new Mismatch(rel, Mismatch.Kind.HARD,
                     "需要流体源 " + describe(expected) + "，当前为 " + describe(actual));
         }

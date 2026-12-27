@@ -122,6 +122,7 @@ public final class FluidSimulator {
             if (cell.horizontal >= maxSpread) continue;
             for (Direction direction : Direction.Plane.HORIZONTAL) {
                 BlockPos next = cell.pos.relative(direction);
+                if (next.equals(source)) continue;
                 if (isFaceBlockedForFluid(level, cell.pos, fromState, direction, next)) continue;
                 if (!canEnter(level, next, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
                         blockerPositions, waterPlantPositions, targetScope)) continue;
@@ -184,6 +185,8 @@ public final class FluidSimulator {
         BlockState state = level.getBlockState(pos);
         FluidState fs = state.getFluidState();
         if (sameFluid(fluid, fs) && fs.isSource()) return false;
+        // 已放置的可含水方块（海泡菜/铁轨/活板门/告示牌等）在原版中阻挡自然水流流入，不会被水冲毁
+        if (fluid.isSame(Fluids.WATER) && FluidTargets.isWaterloggable(state)) return false;
         if (state.isAir() || state.canBeReplaced(fluid) || sameFluid(fluid, fs)) return true;
         return isFragile(state, fluid);
     }
@@ -198,8 +201,11 @@ public final class FluidSimulator {
         }
         BlockState current = level.getBlockState(pos);
         FluidState currentFluid = current.getFluidState();
-        // 含水固体是围挡，不是可以继续流动的液格。
-        if (FluidTargets.isWaterloggedTarget(current)) return false;
+        // 已含水固体或（对水流而言）已放置的可含水方块（海泡菜/铁轨/活板门/告示牌等）均阻挡自然水流流入且不会被水冲毁。
+        if (FluidTargets.isWaterloggedTarget(current)
+                || (fluid.isSame(Fluids.WATER) && FluidTargets.isWaterloggable(current))) {
+            return false;
+        }
 
         boolean currentPassable = current.isAir() || current.canBeReplaced(fluid)
                 || sameFluid(fluid, currentFluid);
@@ -235,7 +241,11 @@ public final class FluidSimulator {
             return true;
         }
         if (planned.fluid()) {
-            // 计划中的源/流动流体是允许流体到来的
+            // 计划中的源/流动流体（含气泡柱）是允许流体到来的
+            return true;
+        }
+        if (planned.skipPlacement() || planned.unplaceableReason() != null) {
+            // 活塞头/移动块或无法直接放置的瞬时状态不能作为实体围堵墙等待，避免流体门禁死锁
             return true;
         }
         if (planned.state() == null) {
