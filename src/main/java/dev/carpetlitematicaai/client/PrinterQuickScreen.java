@@ -233,7 +233,13 @@ public final class PrinterQuickScreen extends Screen {
                         + info.rotation().name() + " " + info.mirror().name() + " "
                         + info.schematicRelativePath());
             } else {
-                sendCmd("fakeplayerprint start " + n);
+                List<LitematicaBridge.PlacementInfo> all = LitematicaBridge.readAllPlacements(minecraft, playerPos());
+                if (!all.isEmpty()) {
+                    LitematicaBridge.PlacementInfo first = all.get(0);
+                    feedback = "你未站在投影范围内（已放置投影在 " + first.minPos().toShortString() + "）";
+                } else {
+                    sendCmd("fakeplayerprint start " + n);
+                }
             }
         })).bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("脚下启动"), b -> withFake(n -> {
@@ -275,7 +281,13 @@ public final class PrinterQuickScreen extends Screen {
                         + info.rotation().name() + " " + info.mirror().name() + " "
                         + info.schematicRelativePath());
             } else {
-                sendCmd("fakeplayerprint clear " + n);
+                List<LitematicaBridge.PlacementInfo> all = LitematicaBridge.readAllPlacements(minecraft, playerPos());
+                if (!all.isEmpty()) {
+                    LitematicaBridge.PlacementInfo first = all.get(0);
+                    feedback = "你未站在投影范围内（已放置投影在 " + first.minPos().toShortString() + "）";
+                } else {
+                    sendCmd("fakeplayerprint clear " + n);
+                }
             }
         })).bounds(x, y, col2, 18).build());
         addRenderableWidget(Button.builder(Component.literal("脚下清场 (已加载投影)"), b -> withFake(n -> {

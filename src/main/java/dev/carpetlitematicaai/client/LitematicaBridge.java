@@ -108,6 +108,15 @@ public final class LitematicaBridge {
 
             Object fileObj = cls.getMethod("getSchematicFile").invoke(placement);
             Path schematicPath = toPath(fileObj);
+            if (schematicPath == null) {
+                try {
+                    Object schem = cls.getMethod("getSchematic").invoke(placement);
+                    if (schem != null) {
+                        schematicPath = toPath(schem.getClass().getMethod("getFile").invoke(schem));
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             if (schematicPath == null) return null;
             String relPath = resolveRelativeSchematicPath(schematicPath, gameDir);
             if (relPath == null || relPath.isBlank()) return null;
@@ -137,47 +146,47 @@ public final class LitematicaBridge {
     }
 
     private static BlockPos[] extractBounds(Object placement) {
-        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        int[] acc = {
+                Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE
+        };
         boolean found = false;
 
+        // Litematica 1.21.x 主接口：getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.ANY)
         try {
-            Method getSubBoxes = placement.getClass().getMethod("getAllSubRegionBoxes");
-            Object mapObj = getSubBoxes.invoke(placement);
-            if (mapObj instanceof Map<?, ?> map) {
-                for (Object box : map.values()) {
-                    BlockPos[] pair = readBoxCorners(box);
-                    if (pair == null) continue;
-                    for (BlockPos p : pair) {
-                        minX = Math.min(minX, p.getX());
-                        minY = Math.min(minY, p.getY());
-                        minZ = Math.min(minZ, p.getZ());
-                        maxX = Math.max(maxX, p.getX());
-                        maxY = Math.max(maxY, p.getY());
-                        maxZ = Math.max(maxZ, p.getZ());
-                        found = true;
-                    }
+            for (Method m : placement.getClass().getMethods()) {
+                if (!"getSubRegionBoxes".equals(m.getName()) || m.getParameterCount() != 1) continue;
+                Class<?> paramType = m.getParameterTypes()[0];
+                if (!paramType.isEnum()) continue;
+                Object arg = pickRequiredEnabled(paramType);
+                if (arg == null) continue;
+                Object mapObj = m.invoke(placement, arg);
+                if (accumulateBoxMap(mapObj, acc)) {
+                    found = true;
+                    break;
                 }
             }
         } catch (Throwable ignored) {
         }
 
+        // 兼容旧版 Litematica 的无参 getAllSubRegionBoxes()
+        if (!found) {
+            try {
+                Method getSubBoxes = placement.getClass().getMethod("getAllSubRegionBoxes");
+                Object mapObj = getSubBoxes.invoke(placement);
+                if (accumulateBoxMap(mapObj, acc)) found = true;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // 兜底：若用户开启了外包围盒渲染，可读取 getEclosingBox / getEnclosingBox
         if (!found) {
             for (String methodName : List.of("getEclosingBox", "getEnclosingBox")) {
                 try {
                     Method m = placement.getClass().getMethod(methodName);
                     Object box = m.invoke(placement);
-                    BlockPos[] pair = readBoxCorners(box);
-                    if (pair != null) {
-                        for (BlockPos p : pair) {
-                            minX = Math.min(minX, p.getX());
-                            minY = Math.min(minY, p.getY());
-                            minZ = Math.min(minZ, p.getZ());
-                            maxX = Math.max(maxX, p.getX());
-                            maxY = Math.max(maxY, p.getY());
-                            maxZ = Math.max(maxZ, p.getZ());
-                            found = true;
-                        }
+                    if (accumulateBox(box, acc)) {
+                        found = true;
                         break;
                     }
                 } catch (Throwable ignored) {
@@ -186,7 +195,42 @@ public final class LitematicaBridge {
         }
 
         if (!found) return null;
-        return new BlockPos[]{new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ)};
+        return new BlockPos[]{new BlockPos(acc[0], acc[1], acc[2]), new BlockPos(acc[3], acc[4], acc[5])};
+    }
+
+    private static Object pickRequiredEnabled(Class<?> enumType) {
+        Object[] constants = enumType.getEnumConstants();
+        if (constants == null || constants.length == 0) return null;
+        for (Object c : constants) {
+            if ("ANY".equals(((Enum<?>) c).name())) return c;
+        }
+        for (Object c : constants) {
+            if ("PLACEMENT_ENABLED".equals(((Enum<?>) c).name())) return c;
+        }
+        return constants[0];
+    }
+
+    private static boolean accumulateBoxMap(Object mapObj, int[] acc) {
+        if (!(mapObj instanceof Map<?, ?> map) || map.isEmpty()) return false;
+        boolean found = false;
+        for (Object box : map.values()) {
+            if (accumulateBox(box, acc)) found = true;
+        }
+        return found;
+    }
+
+    private static boolean accumulateBox(Object box, int[] acc) {
+        BlockPos[] pair = readBoxCorners(box);
+        if (pair == null) return false;
+        for (BlockPos p : pair) {
+            acc[0] = Math.min(acc[0], p.getX());
+            acc[1] = Math.min(acc[1], p.getY());
+            acc[2] = Math.min(acc[2], p.getZ());
+            acc[3] = Math.max(acc[3], p.getX());
+            acc[4] = Math.max(acc[4], p.getY());
+            acc[5] = Math.max(acc[5], p.getZ());
+        }
+        return true;
     }
 
     private static BlockPos[] readBoxCorners(Object box) {

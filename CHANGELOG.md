@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.0.21-beta
+
+### 修复
+
+- **修复「投影内启动 / 投影内清场」及 `/fpgo` / `/fpclear` 无法识别 Litematica 1.21.11 投影位置**：
+  - Litematica `1.21.11`（`sakura-ryoko/litematica`）已注释掉旧版无参 `getAllSubRegionBoxes()`，且外包围盒默认未开启渲染时为 `null`。现改为优先调用 `getSubRegionBoxes(SubRegionPlacement.RequiredEnabled.ANY)` 读取真实世界子区域包围盒，并支持 `getSchematic().getFile()` 路径兜底。
+  - 当玩家未站在已放置投影范围内点击「投影内启动 / 投影内清场」时，面板底部直接提示最近已放置投影的坐标，不再误报“没有完整选区”。
+
 ## 0.0.20-beta
 
 ### 新增
