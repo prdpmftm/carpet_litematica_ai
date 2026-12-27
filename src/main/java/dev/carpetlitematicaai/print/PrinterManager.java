@@ -378,6 +378,32 @@ public final class PrinterManager {
         return job;
     }
 
+    /**
+     * 一键从 Litematica 投影放置信息加载并启动打印/清场（支持旋转与镜像，无需手动 pos1/pos2 或 load）。
+     */
+    public static PrinterJob startFromPlacement(MinecraftServer s, String playerName, String fileName,
+                                                BlockPos anchor,
+                                                net.minecraft.world.level.block.Rotation rotation,
+                                                net.minecraft.world.level.block.Mirror mirror,
+                                                boolean clearOnly) throws IOException {
+        if (schematicsDir == null) startServer(s);
+        String normalizedName = normalizeSchematicName(fileName);
+        Path path = resolveSchematic(normalizedName);
+        if (!Files.isRegularFile(path)) {
+            throw new IOException("服务端找不到投影文件：'" + normalizedName + "'（请确认文件位于 schematics/ 目录）");
+        }
+        LitematicSchematic raw = LitematicParser.load(path, normalizedName);
+        LitematicSchematic schematic = raw.transformed(rotation, mirror);
+        RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
+        loadedSchematic = schematic;
+        loadedAnalysis = analysis;
+        loadedFileName = normalizedName;
+        previewNote = "已直接同步 Litematica 投影放置（旋转=" + rotation.name() + "，镜像=" + mirror.name() + "）";
+        return clearOnly
+                ? startClearJob(playerName, anchor, null)
+                : startJob(playerName, anchor, null);
+    }
+
     /** 让一个新假人加入已有任务，共享目标/脚手架租约、流体缓存与层屏障。 */
     public static PrinterJob joinJob(String memberName, String hostName) throws IOException {
         if (server == null) throw new IOException("服务器尚未启动");

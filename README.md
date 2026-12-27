@@ -3,20 +3,20 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.19--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.20--beta-orange?style=flat-square)
 
 **让 Carpet 假人看懂 `.litematic` 投影，在服务端自动寻路、搭脚手架、挖掘清场、补货并协作施工。**
 
-> - **服务端必需，客户端可选**：逻辑全部运行在服务端，不依赖 Litematica 或 Baritone 运行时代码；客户端装同版本 jar 可获得仿 Litematica 快捷控制面板（无额外网络包，兼容专用服与其它 Carpet 附加包）。
-> - **当前版本：`0.0.19-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+> - **服务端必需，客户端可选**：逻辑全部运行在服务端，不依赖 Litematica 或 Baritone 运行时代码；客户端装同版本 jar 可获得仿 Litematica 快捷控制面板，并可自动读取 Litematica 已放置投影位置（无额外网络包，兼容专用服与其它 Carpet 附加包）。
+> - **当前版本：`0.0.20-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ---
 
 ## ✨ 核心特性
 
-- **📂 直读 Litematica 投影目录**：优先读取游戏/服务端根目录下的 `schematics/`（支持子目录），同时兼容 `config/carpet_litematica_ai/schematics/`，无需两处搬运文件。
+- **📂 直读 Litematica 投影与放置位置**：优先读取 `schematics/` 目录；用 Litematica 放置好投影后，直接站进投影范围执行 `/fpgo` 或点 `/fpui` 的「投影内启动」即可自动同步文件、坐标、旋转与镜像，无需手动选点。
 - **🎛️ 客户端快捷面板（可选）**：支持自定义快捷键（默认未绑定）或 `/fpui`、`/fakeplayerprintui` 打开仿 Litematica 的 4 分页面板（任务控制 / 投影选择 / 选区定位 / 规则配置），支持在线假人 `◀/▶` 切换、投影关键词搜索分页、一键清场与规则切换。
-- **⛏️ 生存拟真挖掘与受困脱困**：打印前自动自上而下清理投影空气区，也支持 `/fakeplayerprint clear` 独立/多假人分区清场；受阻或被困时自动挖除障碍（严禁破坏已完成投影与邻岩浆方块）；自动切背包最优工具、消耗耐久、低耐久保护与满包自动暂停提示。
+- **⛏️ 生存拟真挖掘与受困脱困**：打印前自动自上而下清理投影区域并多轮扫尾，也支持 `/fpclear`、`/fakeplayerprint clear` 独立/多假人分区清场；受阻或被困时自动挖除障碍（严禁破坏已完成投影与邻岩浆方块）；自动切背包最优工具、消耗耐久、低耐久保护与满包自动暂停提示。
 - **🤝 多假人连续分区协作**：`/fakeplayerprint join` 支持 2–8+ 假人协作同一投影（含清场与打印阶段），按长轴/2D 网格划分连续领地、共享目标与脚手架租约、自动防扎堆与掉线接管。
 - **🧭 服务端安全寻路与脚手架**：自动避开深坑/虚空边缘（边缘自动潜行防跌落、禁止跨虚空切角与跑酷）、支持水中上浮脱困、优先沿已建楼板施工、高层自动搭接入塔/作业塔与水平桥，漏斗附近贴身回收脚手架。
 - **🎯 精确方块与安全防护**：支持 `LAYER_ASC` / `NEAREST_FIRST` / `CLUSTER_BFS`、逐层校验、铁轨跨层形状锁定、含水方块两阶段水化、告示牌/容器/旗帜等 NBT 还原、流体扩散预演防冲毁与侦测器红石防误触发。
@@ -37,10 +37,10 @@
 
 ## 🚀 快速上手
 
-1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.19-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板则同步放入客户端 `mods/`）。
-2. **放好投影**：直接把 `.litematic` 放在 `schematics/` 目录即可（与 Litematica 共用）。
+1. **安装模组**：从 [Releases](https://github.com/prdpmftm/carpet_litematica_ai/releases) 下载正式包 `carpet_litematica_ai-0.0.20-beta.jar`（无需 `-sources.jar`），放入服务端 `mods/`（单人/想用快捷面板与自动读投影位置则同步放入客户端 `mods/`）。
+2. **放好投影**：直接用 Litematica 把 `.litematic` 投影放到世界里（文件位于 `schematics/` 目录）。
 3. **启动打印 / 清场**：
-   - **快捷面板**：输入 `/fpui`（或在按键绑定中为 `Litematica AI 打印` 设置快捷键），选择投影与假人后点击 **生成假人 → 加载 → 脚下启动**（或点击 **选区挖掘清场 / 脚下清场**）。
+   - **免选点一键启动（推荐）**：走进 Litematica 投影范围内，输入 `/fpgo Builder`（或打开 `/fpui` 点击 **投影内启动 / 投影内清场**），自动同步位置、旋转与镜像并开始施工！
    - **纯指令方式**：
      ```mcfunction
      /player Builder spawn
@@ -56,6 +56,7 @@
 
 | 指令 | 说明 |
 |---|---|
+| `/fpgo [假人]` / `/fpclear [假人]` | 站在 Litematica 投影范围内直接一键启动打印或挖掘清场（自动同步旋转/镜像） |
 | `/fpui` / `/fakeplayerprintui` | 打开客户端仿 Litematica 快捷控制面板（需客户端安装） |
 | `/fakeplayerprint load <file>` | 加载投影（支持 Tab 补全、中文、空格与子目录） |
 | `/fakeplayerprint start <假人> [x y z]` | 按选区或指定坐标（投影最小角）启动打印（可自动先预清空气区） |

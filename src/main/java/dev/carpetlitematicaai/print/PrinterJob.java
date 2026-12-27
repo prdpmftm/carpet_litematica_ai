@@ -140,6 +140,7 @@ public final class PrinterJob {
     private int finalIdleTicks = 0;
     private int globalIdleTicks = 0;
     private int nextSelectionScanTick = 0;
+    private boolean lastSelectWasThrottled = false;
     private boolean finalSoftCorrected = false;
     private long scaffoldHoldUntil = 0;
     private boolean scaffoldRetainedForNextLayer = false;
@@ -182,8 +183,11 @@ public final class PrinterJob {
     private BlockPos activeClearTarget;
     private int activeClearSinceTick = 0;
     private final Set<BlockPos> clearSkipped = new HashSet<>();
+    private final Set<BlockPos> clearDeferredThisPass = new HashSet<>();
     private final Map<BlockPos, Integer> clearRetryAfter = new HashMap<>();
     private final Map<BlockPos, Integer> clearFailAttempts = new HashMap<>();
+    private int clearSweepPass = 0;
+    private int clearMinedAtPassStart = 0;
     private int clearMinedCount = 0;
 
     private BlockPos escapeDigTarget;
@@ -893,7 +897,11 @@ public final class PrinterJob {
     }
 
     private boolean selectAndStart(ServerPlayer player) {
-        if (tickCount < nextSelectionScanTick && !finalizing && restockItem == null) return false;
+        if (tickCount < nextSelectionScanTick && !finalizing && restockItem == null) {
+            lastSelectWasThrottled = true;
+            return false;
+        }
+        lastSelectWasThrottled = false;
         if (collab != null) {
             collabWaitingFor = "";
             collabWaitingSince = 0;
@@ -2161,8 +2169,23 @@ public final class PrinterJob {
     }
 
     // ------------------------------------------------------------------
-    // 投影空气区预清理 / 区域挖掘（自上而下，支持多假人分区协作）
+    // 投影空气区预清理 / 区域挖掘（自上而下，支持多假人分区协作与多轮扫尾）
     // ------------------------------------------------------------------
+
+    private boolean needsClearAt(BlockPos rel, BlockPos world, BlockState actual) {
+        if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) {
+            return false;
+        }
+        if (actual.getDestroySpeed(level, world) < 0.0f) {
+            clearSkipped.add(rel);
+            return false;
+        }
+        if (clearOnly) return true;
+        BlockTarget target = schematic.targets().get(rel);
+        if (target == null) return true;
+        // 已经符合投影要求的方块保留不动；错误占位的原有方块随本层一并自上而下清净，防止留下悬空土柱或塌方
+        return !isTargetSatisfied(target, world, actual);
+    }
 
     private void tickPreClear(ServerPlayer player) {
         if (!PrinterSettings.allowBreak()) {
@@ -2192,18 +2215,12 @@ public final class PrinterJob {
                 return;
             }
             BlockState actual = level.getBlockState(world);
-            if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) {
+            if (!needsClearAt(rel, world, actual)) {
                 mining.clear(level, player);
                 if (collab != null) collab.releaseTarget(this, rel);
                 activeClearTarget = null;
                 clearFailAttempts.remove(rel);
-                return;
-            }
-            if (actual.getDestroySpeed(level, world) < 0.0f) {
-                mining.clear(level, player);
-                if (collab != null) collab.releaseTarget(this, rel);
-                clearSkipped.add(rel);
-                activeClearTarget = null;
+                clearDeferredThisPass.remove(rel);
                 return;
             }
             if (tickCount - activeClearSinceTick > ACTIVE_STALL_TIMEOUT) {
@@ -2232,15 +2249,41 @@ public final class PrinterJob {
                     if (ServerPathfinder.lastSearchBudgetLimited()) {
                         return;
                     }
+                    // 已有就位脚手架但够不到新目标：优先原地加高，否则立刻回收旧塔避免卡住
+                    if (scaffolds.isReady()) {
+                        if (scaffolds.isPlayerOnTower(player)
+                                && world.getY() - 2 > scaffolds.currentTopY()
+                                && scaffolds.retargetOrExtend(level, player, navigator, world)) {
+                            navigator.stop();
+                            return;
+                        }
+                        requestScaffoldTeardown();
+                        return;
+                    }
                     if (tryStartEscapeDig(player, world)) {
                         return;
                     }
-                    if (PrinterSettings.allowScaffold() && scaffolds.isIdle()
-                            && world.getY() > player.blockPosition().getY() + 2) {
-                        if (scaffolds.startToward(level, player, navigator, world, pos -> {
+                    if (PrinterSettings.allowScaffold() && scaffolds.isIdle()) {
+                        java.util.function.Predicate<BlockPos> forbidden = pos -> {
                             BlockPos relPos = schematic.toRelative(anchor, pos);
                             return relPos != null && scopedTargets.contains(relPos);
-                        })) {
+                        };
+                        List<BlockPos> accessCandidates = findAccessCandidates(player, world, false);
+                        int tried = 0;
+                        for (BlockPos accessFeet : accessCandidates) {
+                            if (tried++ >= 2) break;
+                            if (scaffolds.startAccessToward(level, player, navigator, world, accessFeet, forbidden)) {
+                                navigator.stop();
+                                return;
+                            }
+                        }
+                        if (scaffolds.startToward(level, player, navigator, world, forbidden)) {
+                            navigator.stop();
+                            return;
+                        }
+                        int targetDy = world.getY() - player.blockPosition().getY();
+                        if (targetDy >= 0 && targetDy <= 1
+                                && scaffolds.startBridgeToward(level, player, navigator, world, forbidden)) {
                             navigator.stop();
                             return;
                         }
@@ -2283,6 +2326,7 @@ public final class PrinterJob {
                 if (collab != null) collab.releaseTarget(this, rel);
                 clearFailAttempts.remove(rel);
                 clearRetryAfter.remove(rel);
+                clearDeferredThisPass.remove(rel);
                 activeClearTarget = null;
             }
             return;
@@ -2294,6 +2338,7 @@ public final class PrinterJob {
     private void selectNextClearTarget(ServerPlayer player) {
         if (tickCount < nextSelectionScanTick) return;
         BlockPos best = null;
+        int bestUnderFeetRank = Integer.MAX_VALUE;
         int bestCollabRank = Integer.MAX_VALUE;
         double bestReachBand = Double.MAX_VALUE;
         double bestScore = Double.MAX_VALUE;
@@ -2301,14 +2346,13 @@ public final class PrinterJob {
         boolean anyLeasedByOther = false;
         boolean anyCoolingDown = false;
         Vec3 eye = player.getEyePosition();
+        BlockPos feetBelow = player.blockPosition().below();
         double reachSq = ServerPathfinder.INTERACT_REACH * ServerPathfinder.INTERACT_REACH;
 
         for (int x = clearMinX; x <= clearMaxX; x++) {
             for (int z = clearMinZ; z <= clearMaxZ; z++) {
                 BlockPos rel = new BlockPos(x, clearLayer, z);
-                // 仅清理投影中本应为空气的位置（clearOnly 选区模式下 schematic.targets() 为空，即全区清理）
-                if (schematic.targets().containsKey(rel)) continue;
-                if (clearSkipped.contains(rel)) continue;
+                if (clearSkipped.contains(rel) || clearDeferredThisPass.contains(rel)) continue;
                 if (tickCount < clearRetryAfter.getOrDefault(rel, 0)) {
                     anyCoolingDown = true;
                     continue;
@@ -2320,11 +2364,7 @@ public final class PrinterJob {
                     continue;
                 }
                 BlockState actual = level.getBlockState(world);
-                if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) continue;
-                if (actual.getDestroySpeed(level, world) < 0.0f) {
-                    clearSkipped.add(rel);
-                    continue;
-                }
+                if (!needsClearAt(rel, world, actual)) continue;
                 if (collab != null) {
                     String owner = collab.targetOwner(rel);
                     if (owner != null && !owner.equals(playerName)) {
@@ -2332,6 +2372,8 @@ public final class PrinterJob {
                         continue;
                     }
                 }
+                // 优先清理周围格，最后再挖自己脚下踩着的格，避免提前掉进坑里漏清本层
+                int underFeetRank = world.equals(feetBelow) ? 1 : 0;
                 int collabRank = 0;
                 if (collab != null && PrinterSettings.collabMode() == CollabMode.SECTOR) {
                     String preferred = collab.preferredClearOwner(rel, clearMinX, clearMaxX, clearMinZ, clearMaxZ);
@@ -2341,11 +2383,14 @@ public final class PrinterJob {
                 double reachBand = rawDistSq <= reachSq ? 0.0 : 1.0;
                 double score = rawDistSq + (collab != null ? collab.spreadPenalty(this, world) : 0.0);
                 boolean better = best == null
-                        || collabRank < bestCollabRank
-                        || (collabRank == bestCollabRank && reachBand < bestReachBand)
-                        || (collabRank == bestCollabRank && reachBand == bestReachBand && score < bestScore);
+                        || underFeetRank < bestUnderFeetRank
+                        || (underFeetRank == bestUnderFeetRank && collabRank < bestCollabRank)
+                        || (underFeetRank == bestUnderFeetRank && collabRank == bestCollabRank && reachBand < bestReachBand)
+                        || (underFeetRank == bestUnderFeetRank && collabRank == bestCollabRank
+                        && reachBand == bestReachBand && score < bestScore);
                 if (better) {
                     best = rel;
+                    bestUnderFeetRank = underFeetRank;
                     bestCollabRank = collabRank;
                     bestReachBand = reachBand;
                     bestScore = score;
@@ -2373,7 +2418,7 @@ public final class PrinterJob {
             return;
         }
 
-        // 本层已全部清空：自上而下推进到下一层（协作模式走共享屏障）
+        // 本层所有可达目标已清空：自上而下推进到下一层（协作模式走共享屏障）
         if (collab != null) {
             if (collab.tryAdvanceClearLayer(this, clearLayer)) {
                 if (!collab.preClearing()) {
@@ -2391,8 +2436,40 @@ public final class PrinterJob {
             clearLayer--;
             clearRetryAfter.clear();
         } else {
+            // 全区域自上而下扫完一轮后，复查是否还有沙砾塌方/先前太高被延后的残留方块，有进展则自顶向下再扫一轮直至彻底清净
+            int highestRemaining = findHighestRemainingClearLayer();
+            if (highestRemaining >= clearMinY && clearSweepPass < 6
+                    && (clearSweepPass == 0 || clearMinedCount > clearMinedAtPassStart)) {
+                clearSweepPass++;
+                clearMinedAtPassStart = clearMinedCount;
+                clearDeferredThisPass.clear();
+                clearFailAttempts.clear();
+                clearRetryAfter.clear();
+                clearLayer = highestRemaining;
+                nextSelectionScanTick = tickCount + 2;
+                CarpetLitematicaAiMod.LOGGER.info("假人 {} 第 {} 轮清场扫尾：检测到 Y={} 仍有残留方块，继续自上而下清理",
+                        playerName, clearSweepPass, anchor.getY() + highestRemaining);
+                return;
+            }
             finishPreClear();
         }
+    }
+
+    private int findHighestRemainingClearLayer() {
+        for (int y = clearMaxY; y >= clearMinY; y--) {
+            for (int x = clearMinX; x <= clearMaxX; x++) {
+                for (int z = clearMinZ; z <= clearMaxZ; z++) {
+                    BlockPos rel = new BlockPos(x, y, z);
+                    if (clearSkipped.contains(rel)) continue;
+                    BlockPos world = anchor.offset(rel);
+                    if (!level.isLoaded(world)) continue;
+                    if (needsClearAt(rel, world, level.getBlockState(world))) {
+                        return y;
+                    }
+                }
+            }
+        }
+        return clearMinY - 1;
     }
 
     private void deferClearTarget(BlockPos rel, ServerPlayer player) {
@@ -2401,11 +2478,12 @@ public final class PrinterJob {
         if (collab != null) collab.releaseTarget(this, rel);
         activeClearTarget = null;
         int fails = clearFailAttempts.merge(rel, 1, Integer::sum);
-        if (fails >= 4) {
-            clearSkipped.add(rel);
+        if (fails >= 3) {
+            // 本轮先延后，等下层清理或下一轮扫尾时重试，不再永久丢弃导致漏挖
+            clearDeferredThisPass.add(rel);
             clearRetryAfter.remove(rel);
         } else {
-            clearRetryAfter.put(rel, tickCount + 60);
+            clearRetryAfter.put(rel, tickCount + 40);
         }
     }
 
@@ -2416,26 +2494,31 @@ public final class PrinterJob {
         }
         activeClearTarget = null;
         clearRetryAfter.clear();
+        clearDeferredThisPass.clear();
+        // 无论纯清场还是打印前预清理，结束清场前都先回收遗留脚手架，防止带着旧塔进第 1 层导致卡住
+        if (scaffolds.hasPlan()) {
+            requestScaffoldTeardown();
+            return;
+        }
         if (clearOnly) {
-            if (scaffolds.hasPlan()) {
-                requestScaffoldTeardown();
-                return;
-            }
             preClearing = false;
             stopNavigation();
             releaseTickets();
             leaveCollab();
             state = State.DONE;
             terminalReason = "区域挖掘清理完成（共挖掘 " + clearMinedCount + " 格"
-                    + (clearSkipped.isEmpty() ? "" : "，跳过不可达/不可破坏 " + clearSkipped.size() + " 格") + "）";
+                    + (clearSkipped.isEmpty() ? "" : "，跳过不可破坏 " + clearSkipped.size() + " 格") + "）";
             String msg = "Carpet Litematica AI：假人 " + playerName + " " + terminalReason;
             CarpetLitematicaAiMod.LOGGER.info(msg);
             server.getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
             return;
         }
         preClearing = false;
+        nextSelectionScanTick = 0;
+        lastSelectWasThrottled = false;
+        verifyAfterTick = tickCount + 5;
         if (clearMinedCount > 0) {
-            CarpetLitematicaAiMod.LOGGER.info("假人 {} 投影空气区预清理完成（共清理 {} 格），开始逐层打印",
+            CarpetLitematicaAiMod.LOGGER.info("假人 {} 投影区域预清理完成（共清理 {} 格），开始逐层打印",
                     playerName, clearMinedCount);
         }
     }
@@ -3219,13 +3302,14 @@ public final class PrinterJob {
             boolean canAdvanceLayerWithScaffold = scaffoldRetainedForNextLayer
                     && order.usesLayers() && !finalizing;
             if (!canAdvanceLayerWithScaffold) {
-                // 选择阶段没有找到可复用目标：要么仍在防止抖动的保留窗口里，要么正在准备回收。
+                // 选择阶段没有找到可复用目标：保留窗口结束后立即回收脚手架，避免一直卡住无法推进层。
                 if (tickCount < scaffoldHoldUntil) return;
+                requestScaffoldTeardown();
                 return;
             }
         }
-        // selectAndStart 尚未到扫描窗口（只是节流跳过）时，不要误跑逐层校验导致把正常方块标成阻塞
-        if (!finalizing && tickCount < nextSelectionScanTick) return;
+        // 仅在 selectAndStart 本 tick 因节流跳过（未实际扫描）时才跳过逐层校验，绝不在真正扫出空候选后永远卡死
+        if (!finalizing && lastSelectWasThrottled) return;
         if (hasBlockingHardWait()) return;
         if (!blockingIssues.isEmpty()) return;
         if (!railCheckDue.isEmpty()) return;
