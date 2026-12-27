@@ -53,10 +53,9 @@ public final class ItemResolver {
         BLOCK_TO_ITEM.put("minecraft:big_dripleaf_stem", "minecraft:big_dripleaf");
         BLOCK_TO_ITEM.put("minecraft:bamboo_sapling", "minecraft:bamboo");
 
-        // 没有物品的“状态方块”：打印器无法用一桶水/一把火重建这些瞬间状态
+        // 没有物品的“状态方块”：打印器无法用生存物品直接重建这些瞬间状态（气泡柱已按水源桶处理）
         BLOCK_TO_ITEM.put("minecraft:piston_head", UNSET);
         BLOCK_TO_ITEM.put("minecraft:moving_piston", UNSET);
-        BLOCK_TO_ITEM.put("minecraft:bubble_column", UNSET);
         BLOCK_TO_ITEM.put("minecraft:fire", UNSET);
         BLOCK_TO_ITEM.put("minecraft:soul_fire", UNSET);
         BLOCK_TO_ITEM.put("minecraft:nether_portal", UNSET);

@@ -3,12 +3,12 @@
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-3f9b47?style=flat-square)
 ![Fabric](https://img.shields.io/badge/Fabric-Loader%20%E2%89%A50.18.2-9b6a3f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.0.22--beta-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.0.23--beta-orange?style=flat-square)
 
 **让 Carpet 假人看懂 `.litematic` 投影，在服务端自动寻路、搭脚手架、挖掘清场、补货并协作施工。**
 
 > - **服务端必需，客户端可选**：逻辑全部运行在服务端，不依赖 Litematica 或 Baritone 运行时代码；客户端装同版本 jar 可获得仿 Litematica 快捷控制面板，并可自动读取 Litematica 已放置投影位置（无额外网络包，兼容专用服与其它 Carpet 附加包）。
-> - **当前版本：`0.0.22-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+> - **当前版本：`0.0.23-beta`（测试版）**，建议先在测试存档体验。完整变更见 [CHANGELOG.md](CHANGELOG.md)，技术细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ---
 
