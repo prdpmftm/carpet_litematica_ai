@@ -126,4 +126,70 @@ public final class LitematicSchematic {
     }
 
     public int columns() { return sizeX * sizeZ; }
+
+    /**
+     * 按 Litematica 的先镜像（Mirror）后旋转（Rotation）顺序变换全部目标坐标与方块状态，
+     * 并重新归一化到最小角 (0, 0, 0)，以便与 Litematica 世界放置包围盒精确重合。
+     */
+    public LitematicSchematic transformed(net.minecraft.world.level.block.Rotation rotation,
+                                          net.minecraft.world.level.block.Mirror mirror) {
+        if ((rotation == null || rotation == net.minecraft.world.level.block.Rotation.NONE)
+                && (mirror == null || mirror == net.minecraft.world.level.block.Mirror.NONE)) {
+            return this;
+        }
+        net.minecraft.world.level.block.Rotation rot = rotation == null
+                ? net.minecraft.world.level.block.Rotation.NONE : rotation;
+        net.minecraft.world.level.block.Mirror mir = mirror == null
+                ? net.minecraft.world.level.block.Mirror.NONE : mirror;
+
+        int maxX = Math.max(0, sizeX - 1);
+        int maxZ = Math.max(0, sizeZ - 1);
+        int[][] corners = {{0, 0}, {maxX, 0}, {0, maxZ}, {maxX, maxZ}};
+        int minTX = Integer.MAX_VALUE, maxTX = Integer.MIN_VALUE;
+        int minTZ = Integer.MAX_VALUE, maxTZ = Integer.MIN_VALUE;
+        for (int[] c : corners) {
+            BlockPos p = transformCoord(c[0], 0, c[1], mir, rot);
+            minTX = Math.min(minTX, p.getX());
+            maxTX = Math.max(maxTX, p.getX());
+            minTZ = Math.min(minTZ, p.getZ());
+            maxTZ = Math.max(maxTZ, p.getZ());
+        }
+        int newSizeX = maxTX - minTX + 1;
+        int newSizeZ = maxTZ - minTZ + 1;
+
+        Map<BlockPos, BlockTarget> newTargets = new LinkedHashMap<>(targets.size());
+        for (BlockTarget t : targets.values()) {
+            BlockPos tp = transformCoord(t.x(), t.y(), t.z(), mir, rot);
+            int nx = tp.getX() - minTX;
+            int ny = tp.getY();
+            int nz = tp.getZ() - minTZ;
+            net.minecraft.world.level.block.state.BlockState newState = t.state() == null
+                    ? null : t.state().mirror(mir).rotate(rot);
+            BlockPos key = new BlockPos(nx, ny, nz);
+            newTargets.put(key, new BlockTarget(nx, ny, nz, newState, t.blockId(),
+                    t.primaryItem(), t.extraItem(), t.fluidSource(), t.fluidFlow(),
+                    t.unplaceableReason(), t.blockEntityData(), t.role()));
+        }
+        return new LitematicSchematic(name, author, description, fileName,
+                newSizeX, sizeY, newSizeZ, newTargets, warnings,
+                regionCount, tileEntityCount, entityCount);
+    }
+
+    private static BlockPos transformCoord(int x, int y, int z,
+                                           net.minecraft.world.level.block.Mirror mirror,
+                                           net.minecraft.world.level.block.Rotation rotation) {
+        int mx = x;
+        int mz = z;
+        switch (mirror) {
+            case LEFT_RIGHT -> mz = -mz;
+            case FRONT_BACK -> mx = -mx;
+            case NONE -> {}
+        }
+        return switch (rotation) {
+            case CLOCKWISE_90 -> new BlockPos(-mz, y, mx);
+            case CLOCKWISE_180 -> new BlockPos(-mx, y, -mz);
+            case COUNTERCLOCKWISE_90 -> new BlockPos(mz, y, -mx);
+            case NONE -> new BlockPos(mx, y, mz);
+        };
+    }
 }

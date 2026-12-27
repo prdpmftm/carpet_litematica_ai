@@ -108,6 +108,30 @@ public final class FakeplayerPrintCommand {
                                         .then(Commands.argument("z", IntegerArgumentType.integer())
                                                 .executes(FakeplayerPrintCommand::clearAtCoords))))));
 
+        root.then(Commands.literal("place")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .then(Commands.argument("rotation", StringArgumentType.word())
+                                                        .then(Commands.argument("mirror", StringArgumentType.word())
+                                                                .then(Commands.argument("file", StringArgumentType.greedyString())
+                                                                        .suggests(FILES)
+                                                                        .executes(ctx -> startFromPlacement(ctx, false))))))))));
+
+        root.then(Commands.literal("placeclear")
+                .then(Commands.argument("fakeplayerName", StringArgumentType.word())
+                        .suggests(FAKE_PLAYERS)
+                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                .then(Commands.argument("y", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                .then(Commands.argument("rotation", StringArgumentType.word())
+                                                        .then(Commands.argument("mirror", StringArgumentType.word())
+                                                                .then(Commands.argument("file", StringArgumentType.greedyString())
+                                                                        .suggests(FILES)
+                                                                        .executes(ctx -> startFromPlacement(ctx, true))))))))));
+
         root.then(Commands.literal("join")
                 .then(Commands.argument("fakeplayerName", StringArgumentType.word())
                         .suggests(FAKE_PLAYERS)
@@ -446,6 +470,55 @@ public final class FakeplayerPrintCommand {
             error(ctx, "启动清场失败：" + e.getMessage());
             return 0;
         }
+    }
+
+    private static int startFromPlacement(CommandContext<CommandSourceStack> ctx, boolean clearOnly) {
+        String name = StringArgumentType.getString(ctx, "fakeplayerName");
+        BlockPos anchor = new BlockPos(
+                IntegerArgumentType.getInteger(ctx, "x"),
+                IntegerArgumentType.getInteger(ctx, "y"),
+                IntegerArgumentType.getInteger(ctx, "z"));
+        String rotRaw = StringArgumentType.getString(ctx, "rotation");
+        String mirRaw = StringArgumentType.getString(ctx, "mirror");
+        String file = StringArgumentType.getString(ctx, "file");
+        try {
+            net.minecraft.world.level.block.Rotation rotation = parseRotation(rotRaw);
+            net.minecraft.world.level.block.Mirror mirror = parseMirror(mirRaw);
+            PrinterJob job = PrinterManager.startFromPlacement(
+                    ctx.getSource().getServer(), name, file, anchor, rotation, mirror, clearOnly);
+            if (clearOnly) {
+                reply(ctx, "已按 Litematica 投影位置启动清场：" + file
+                        + " @ " + anchor.toShortString()
+                        + "（旋转=" + rotation.name() + "，镜像=" + mirror.name() + "）");
+            } else {
+                responseStart(ctx, job, anchor);
+                reply(ctx, "已自动同步 Litematica 投影位置：" + file
+                        + "（旋转=" + rotation.name() + "，镜像=" + mirror.name() + "）");
+            }
+            return 1;
+        } catch (Exception e) {
+            error(ctx, (clearOnly ? "按投影位置清场失败：" : "按投影位置启动失败：") + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static net.minecraft.world.level.block.Rotation parseRotation(String raw) {
+        if (raw == null) return net.minecraft.world.level.block.Rotation.NONE;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "CLOCKWISE_90", "CW_90", "90" -> net.minecraft.world.level.block.Rotation.CLOCKWISE_90;
+            case "CLOCKWISE_180", "CW_180", "180" -> net.minecraft.world.level.block.Rotation.CLOCKWISE_180;
+            case "COUNTERCLOCKWISE_90", "CCW_90", "270" -> net.minecraft.world.level.block.Rotation.COUNTERCLOCKWISE_90;
+            default -> net.minecraft.world.level.block.Rotation.NONE;
+        };
+    }
+
+    private static net.minecraft.world.level.block.Mirror parseMirror(String raw) {
+        if (raw == null) return net.minecraft.world.level.block.Mirror.NONE;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case "LEFT_RIGHT" -> net.minecraft.world.level.block.Mirror.LEFT_RIGHT;
+            case "FRONT_BACK" -> net.minecraft.world.level.block.Mirror.FRONT_BACK;
+            default -> net.minecraft.world.level.block.Mirror.NONE;
+        };
     }
 
     private static ServerLevel requireFakeLevel(CommandContext<CommandSourceStack> ctx, String name) {

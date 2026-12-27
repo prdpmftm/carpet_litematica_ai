@@ -54,6 +54,7 @@ public final class PrinterQuickScreen extends Screen {
     private int schematicsPerPage = SCHEMATICS_PER_PAGE;
     private int schematicPage = 0;
     private int schematicPageBarY = 0;
+    private LitematicaBridge.PlacementInfo standingPlacement;
     private String feedback = "提示：点击任意按钮将自动发送对应指令";
 
     private int panelLeft;
@@ -70,12 +71,33 @@ public final class PrinterQuickScreen extends Screen {
         this.parent = parent;
     }
 
+    /** 供 /fpgo、/fpclear 读取当前选中的假人名（默认取最近选择或首个在线假人）。 */
+    public static String resolveActiveFakeplayer(net.minecraft.client.Minecraft mc) {
+        if (lastFakeplayer != null && !lastFakeplayer.isBlank()) {
+            return lastFakeplayer.trim();
+        }
+        if (mc != null && mc.player != null && mc.player.connection != null) {
+            String self = mc.player.getGameProfile().name();
+            for (PlayerInfo info : mc.player.connection.getOnlinePlayers()) {
+                String name = info.getProfile().name();
+                if (name != null && !name.isBlank() && !name.equals(self)) {
+                    return name;
+                }
+            }
+        }
+        return "Builder";
+    }
+
     @Override
     protected void init() {
         refreshOnlinePlayers();
         if (!schematicsLoaded) {
             refreshSchematics();
             schematicsLoaded = true;
+        }
+        standingPlacement = LitematicaBridge.findPlacementAt(minecraft, playerPos());
+        if (standingPlacement != null && lastSchematic.isEmpty()) {
+            lastSchematic = standingPlacement.schematicRelativePath();
         }
 
         // 仅在首次打开或假人名为空时自动预选第一个在线假人，不覆盖用户手动选中的 "Builder"
@@ -198,11 +220,22 @@ public final class PrinterQuickScreen extends Screen {
             sendCmd("fakeplayerprint join " + n + " " + host);
         })).bounds(bx + (btn3W + gap) * 2, y, remainW - (btn3W + gap) * 2, 18).build());
 
-        // 主任务控制（3 行 × 4 列）
+        // 主任务控制（4 行）
         int col4 = (innerW - gap * 3) / 4;
         y += 32;
-        addRenderableWidget(Button.builder(Component.literal("选区启动"), b -> withFake(n -> sendCmd("fakeplayerprint start " + n)))
-                .bounds(x, y, col4, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("投影内启动"), b -> withFake(n -> {
+            LitematicaBridge.PlacementInfo info = LitematicaBridge.findPlacementAt(minecraft, playerPos());
+            if (info != null) {
+                standingPlacement = info;
+                BlockPos min = info.minPos();
+                sendCmd("fakeplayerprint place " + n + " "
+                        + min.getX() + " " + min.getY() + " " + min.getZ() + " "
+                        + info.rotation().name() + " " + info.mirror().name() + " "
+                        + info.schematicRelativePath());
+            } else {
+                sendCmd("fakeplayerprint start " + n);
+            }
+        })).bounds(x, y, col4, 18).build());
         addRenderableWidget(Button.builder(Component.literal("脚下启动"), b -> withFake(n -> {
             BlockPos p = playerPos();
             if (p != null) sendCmd("fakeplayerprint start " + n + " " + p.getX() + " " + p.getY() + " " + p.getZ());
@@ -232,9 +265,20 @@ public final class PrinterQuickScreen extends Screen {
                 .bounds(x + col2 + gap, y, innerW - col2 - gap, 18).build());
 
         y += 22;
-        addRenderableWidget(Button.builder(Component.literal("选区挖掘清场"), b -> withFake(n -> sendCmd("fakeplayerprint clear " + n)))
-                .bounds(x, y, col2, 18).build());
-        addRenderableWidget(Button.builder(Component.literal("脚下清场 (投影空气)"), b -> withFake(n -> {
+        addRenderableWidget(Button.builder(Component.literal("投影内清场"), b -> withFake(n -> {
+            LitematicaBridge.PlacementInfo info = LitematicaBridge.findPlacementAt(minecraft, playerPos());
+            if (info != null) {
+                standingPlacement = info;
+                BlockPos min = info.minPos();
+                sendCmd("fakeplayerprint placeclear " + n + " "
+                        + min.getX() + " " + min.getY() + " " + min.getZ() + " "
+                        + info.rotation().name() + " " + info.mirror().name() + " "
+                        + info.schematicRelativePath());
+            } else {
+                sendCmd("fakeplayerprint clear " + n);
+            }
+        })).bounds(x, y, col2, 18).build());
+        addRenderableWidget(Button.builder(Component.literal("脚下清场 (已加载投影)"), b -> withFake(n -> {
             BlockPos p = playerPos();
             if (p != null) sendCmd("fakeplayerprint clear " + n + " " + p.getX() + " " + p.getY() + " " + p.getZ());
         })).bounds(x + col2 + gap, y, innerW - col2 - gap, 18).build());
@@ -447,8 +491,16 @@ public final class PrinterQuickScreen extends Screen {
         graphics.drawCenteredString(this.font, this.title, panelLeft + panelWidth / 2, panelTop + 6, 0xFFE6F4FF);
 
         if (activeTab == Tab.TASK) {
-            String onlineTip = "任务快捷操作（在线可选假人：" + onlinePlayers.size() + "）";
-            graphics.drawString(this.font, Component.literal(onlineTip), panelLeft + 10, panelTop + 95, 0xFF8ECAE6);
+            if (standingPlacement != null) {
+                String tip = "✔ 已定位投影：" + standingPlacement.schematicRelativePath()
+                        + " @ " + standingPlacement.minPos().toShortString();
+                String shownTip = this.font.plainSubstrByWidth(tip, panelWidth - 20);
+                graphics.drawString(this.font, Component.literal(shownTip), panelLeft + 10, panelTop + 95, 0xFF7AE582);
+            } else {
+                String onlineTip = "可选假人：" + onlinePlayers.size() + "（站进 Litematica 投影内可点「投影内启动」或 /fpgo）";
+                String shownTip = this.font.plainSubstrByWidth(onlineTip, panelWidth - 20);
+                graphics.drawString(this.font, Component.literal(shownTip), panelLeft + 10, panelTop + 95, 0xFF8ECAE6);
+            }
         } else if (activeTab == Tab.SCHEMATICS) {
             List<String> filtered = filteredSchematics();
             int totalPages = Math.max(1, (filtered.size() + schematicsPerPage - 1) / schematicsPerPage);
