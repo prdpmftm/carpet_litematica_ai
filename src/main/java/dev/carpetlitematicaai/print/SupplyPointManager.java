@@ -171,7 +171,7 @@ public final class SupplyPointManager {
             for (int slot = 0; slot < container.getContainerSize(); slot++) {
                 ItemStack stack = container.getItem(slot);
                 if (stack.isEmpty()) continue;
-                if (stack.getItem() == item) {
+                if (stack.getItem() == item && MaterialHelper.isUsableBuildingStack(stack)) {
                     directCount += stack.getCount();
                     if (firstDirect == null) {
                         firstDirect = new StockLocation(spot.pos(), slot, false, -1);
@@ -205,10 +205,10 @@ public final class SupplyPointManager {
             Container container = spot.container();
             for (int slot = 0; slot < container.getContainerSize() && remaining > 0; slot++) {
                 ItemStack stack = container.getItem(slot);
-                if (stack.isEmpty() || stack.getItem() != item) continue;
+                if (stack.isEmpty() || stack.getItem() != item || !MaterialHelper.isUsableBuildingStack(stack)) continue;
                 int room = MaterialHelper.capacityFor(player, stack);
                 int amount = Math.min(Math.min(stack.getCount(), remaining), room);
-                if (amount <= 0) break;
+                if (amount <= 0) continue;
                 int moved = moveOut(container, slot, player, amount);
                 directTaken += moved;
                 remaining -= moved;
@@ -230,10 +230,10 @@ public final class SupplyPointManager {
                 boolean changed = false;
                 for (int inner = 0; inner < items.size() && remaining > 0; inner++) {
                     ItemStack inside = items.get(inner);
-                    if (inside.isEmpty() || inside.getItem() != item) continue;
+                    if (inside.isEmpty() || inside.getItem() != item || !MaterialHelper.isUsableBuildingStack(inside)) continue;
                     int room = MaterialHelper.capacityFor(player, inside);
                     int amount = Math.min(Math.min(inside.getCount(), remaining), room);
-                    if (amount <= 0) break;
+                    if (amount <= 0) continue;
                     ItemStack attempt = inside.copyWithCount(amount);
                     player.getInventory().add(attempt);
                     int moved = amount - attempt.getCount();

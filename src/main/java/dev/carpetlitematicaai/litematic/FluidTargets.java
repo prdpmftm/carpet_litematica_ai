@@ -30,11 +30,12 @@ public final class FluidTargets {
         return state != null && state.is(net.minecraft.world.level.block.Blocks.BUBBLE_COLUMN);
     }
 
-    /** 气泡柱（灵魂沙/岩浆块上的水源）在放水后由原版刻自动转换，因此水源状态与气泡柱均视为满足。 */
+    /** 气泡柱（灵魂沙/岩浆块上的水源）与普通水源互相转换时均视为满足，防止假人反复打水或误判未就位。 */
     public static boolean isFluidSourceSatisfied(BlockState expected, BlockState actual) {
         if (expected == null || actual == null) return false;
         if (actual == expected && actual.getFluidState().isSource()) return true;
-        if (isBubbleColumn(expected)) {
+        if (isBubbleColumn(expected) || (expected.is(net.minecraft.world.level.block.Blocks.WATER)
+                && expected.getFluidState().isSource() && isBubbleColumn(actual))) {
             return (actual.is(net.minecraft.world.level.block.Blocks.BUBBLE_COLUMN)
                     || actual.is(net.minecraft.world.level.block.Blocks.WATER))
                     && actual.getFluidState().isSource()

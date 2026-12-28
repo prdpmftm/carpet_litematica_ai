@@ -78,7 +78,9 @@ public final class FluidFlowCache {
             }
             return deferredResult(source);
         }
-        entries.put(source.immutable(), new Entry(fluid, result, false));
+        if (!result.deferred()) {
+            entries.put(source.immutable(), new Entry(fluid, result, false));
+        }
         recomputes++;
         return result;
     }

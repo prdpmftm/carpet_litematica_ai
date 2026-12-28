@@ -1,5 +1,24 @@
 # 更新日志
 
+## 0.0.25-beta
+
+### 修复
+
+- **全面修复假人卡死、被封进上层平台、脚手架互锁与寻路失灵**：
+  - **防止假人被封进上层楼板/门/床窒息**：`PrinterJob` 放置实体方块前取消了“存在脚手架计划时跳过自占检查”的漏洞，改为对目标格及成对方块（门/床）另一半做真实碰撞箱（`VoxelShape` AABB）重合检测；`ServerNavigator.tickTowardsExcluding()` 同步校验让位后碰撞箱不再相交，站在塔上重合时自动让位/回收。
+  - **修复 `tryProactiveAccess()` 无限回传循环与高耗卡顿**：`tryProactiveAccess()` 增加 15 tick 扫描节流，回传接入塔顶前先经 `ScaffoldManager.canExtendTowerForAccess()` 校验加高条件并在回传后立即进入 `BUILDING`，彻底消除每 tick 原地循环传送；同时修正 `hasOpenAccessShaft()` 空气井高度下界（`Math.min` → `Math.max`）并过滤高处浅凹坑。
+  - **修复 `ServerPathfinder` 预算锁死脚手架与假人无限弹跳**：提高每 tick/单假人 A* 节点与搜索预算，避免 `NO_PATH` 后立即耗尽预算导致后续所有脚手架尝试全部失败；`ServerNavigator` 在 `stepJumpAirborne` 空中帧正常累加 `noMoveTicks`，并在攀爬/离塔时精确判定脚手架顶面高度，解决在 1 格台阶/脚手架塔顶反复跳动 60 秒卡死的问题；支持从水中直接起寻（`resolveStandableFeet(..., true)`），半砖/灵魂沙/地毯等低碰撞箱表面正确换算落脚格且禁止从半砖起跳 1.5 格。
+  - **修复脚手架回收互锁与悬空桥跌落**：`requestScaffoldTeardown()` 在无活跃任务时一并清理残留的攀爬/下降/离塔导航状态，`finishActive()` 与清场完成同步调用 `stopNavigation()`；`ServerPathfinder` 豁免脚手架柱体本身被狭窄三面墙过滤、禁止向深坑悬空脚手架桥向下步进；`ScaffoldManager` 移除 `startToward()` 中错误的目标格窄墙过滤，并在 `forceCleanup()` 传送前搜索安全落脚点。
+- **全面修复无法打到下一层、流体/铁轨/侦测器/协作收尾死锁**：
+  - **修复 `setWait()` 锁死与不可达重试无限循环**：移除 `setWait()` 禁止 `HARD → SOFT` 降级的守卫，避免补料/区块加载完成后旧 `HARD` 等待永久锁死本层；`canSkipForLayerAdvance()` 放行已超重试上限标记为“已跳过，稍后回填”的目标，打破 `deferReach` 反复唤醒死循环（最终校验仍全量核对）。
+  - **修复铁轨反复拆放、白嫖水化与收尾顺序错误**：`tickActive()` 等待 `railCheckDue` 复查期间不再误挖铁轨，跨层影响铁轨正确挂起 `SOFT` 等待且不跳过水化阶段；`processRailChecks()` 与 `finalizeStep()` 修正形状时保留当前 `WATERLOGGED` 状态，且 `finalizeStep()` 改为先执行普通 `UPDATE_ALL` 修正再锁定铁轨 `UPDATE_KNOWN_SHAPE`；协作收尾检查提前至 `finalSoftCorrected` 之前，防止队友尚未完工时提前报错 `BLOCKED`。
+  - **修复流体未加载区块永久缓存与三方死锁**：`FluidSimulator` 遇到未加载区块标记 `deferred=true`，`FluidFlowCache` 不再缓存 `deferred` 结果；`FluidTargets` 允许灵魂沙/岩浆块上的水源接受气泡柱满足；`collectWaterReachThroughLayer()` 仅纳入本层已就位或安全可放的水源，打破“水源等上层围墙—水生植物等水源—本层等植物”三方死锁；修复顶层含水方块无法进入收尾、水源覆写流动水被误当障碍、以及 `MiningHelper` 对流体格空手拟真挖 15000 tick 的卡顿。
+  - **修复成对双格方块与侦测器/支撑跨层依赖死锁**：主半格不在选区或不可还原的 `DOUBLE_UPPER` / `BED_HEAD` 自动标为 `hardBlocked`；`frontReady()` 对选区外/不可还原/仅 `SOFT` 差异的方块放行，`observerDependsOnUpperLayer()` 与 `supportDependsOnUpperLayer()` 传递穿透并增加环路防护。
+- **修复挖掘工具/物资安全、补货超时、持久化与资源泄漏等致命问题**：
+  - **物资与容器安全**：`MaterialHelper` 与 `SupplyPointManager` 拒绝将装有物品的潜影盒当作普通建筑方块消耗，消耗限定主背包 36 格（绝不误吃穿戴护甲/副手），并修复取料遍历遇到单格满容提前 `break` 的问题；`canSafelyDigObstruction()` 无条件保护所有非空容器、待水化干放方块及跨层铁轨；`needsClearAt()` 在投影清场模式保留已正确建好的投影方块；修复 `MiningHelper.selectBestTool()` 低耐久保护被非工具物品绕过的问题。
+  - **补货防卡死与任务失败退避**：`tickRestock()` 新增满包预检与 600 tick 超时中止；`tickActive()` 在挖掘/放置报错时加入 40 tick 冷却退避并将永久错误转入 `hardBlocked`，消除每 2 tick 空转死循环。
+  - **持久化与生命周期清理**：`TaskPersistence` 持久化投影旋转（`rotation`）与镜像（`mirror`）并在假人离线时保留上次 `resumePos`，`PrinterManager.resumeSavedTask()` 恢复传送前校验安全地面防止摔死；假人离线/死亡/跨维度时自动释放 512 区块加载票据与协作租约，`PrinterManager.shutdown()` 彻底重置全部静态状态；`CollabTaskContext` 钳制共享层号范围。
+
 ## 0.0.24-beta
 
 ### 修复

@@ -50,7 +50,9 @@ public final class FluidSimulator {
                          Set<BlockPos> blockerPositions, Set<BlockPos> waterPlantPositions,
                          boolean deferred) {
         public String summary() {
-            if (deferred) return "流体模拟预算用尽，稍后重试";
+            if (deferred) {
+                return hazards.isEmpty() ? "流体模拟预算用尽，稍后重试" : hazards.values().iterator().next();
+            }
             if (safe) {
                 return "安全（模拟 " + flow.size() + " 格" + (spillCells > 0 ? "，其中计划外扩散 " + spillCells + " 格" : "") + "）";
             }
@@ -74,6 +76,10 @@ public final class FluidSimulator {
         if (sourceFluidState.isEmpty()) {
             return new Result(true, Set.of(), Map.of(), 0, 0, 0, Set.of(), Set.of(), false);
         }
+        if (!level.isLoaded(source)) {
+            return new Result(false, Set.of(), Map.of(source.immutable(), "区块未加载，无法确认流体扩散范围"),
+                    0, 0, 0, Set.of(), Set.of(), true);
+        }
         int maxSpread = fluid == Fluids.LAVA && level.dimension() != Level.NETHER ? 3 : 7;
 
         Map<BlockPos, Integer> strength = new HashMap<>();
@@ -84,6 +90,7 @@ public final class FluidSimulator {
         int[] blockers = {0};
         int[] fragiles = {0};
         int[] visited = {0};
+        boolean[] unloadedHit = {false};
         Set<BlockPos> blockerPositions = new HashSet<>();
         Set<BlockPos> waterPlantPositions = new HashSet<>();
         Cell start = new Cell(source, 0, false, true);
@@ -108,7 +115,7 @@ public final class FluidSimulator {
                 boolean belowOpen = !blockedDown && isOpen(level, below, fluid);
                 if (belowOpen) {
                     if (canEnter(level, below, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
-                            blockerPositions, waterPlantPositions, targetScope)) {
+                            unloadedHit, blockerPositions, waterPlantPositions, targetScope)) {
                         enqueue(below, 0, true, strength, queue);
                     }
                     // 原版规则：下方悬空（或为流动水）时流体垂直下落，仅当源周围已有 ≥3 个同类源时才同步向四周展开，
@@ -125,15 +132,16 @@ public final class FluidSimulator {
                 if (next.equals(source)) continue;
                 if (isFaceBlockedForFluid(level, cell.pos, fromState, direction, next)) continue;
                 if (!canEnter(level, next, fluid, schematic, anchor, hazards, spill, blockers, fragiles,
-                        blockerPositions, waterPlantPositions, targetScope)) continue;
+                        unloadedHit, blockerPositions, waterPlantPositions, targetScope)) continue;
                 int nextHorizontal = cell.falling ? 1 : cell.horizontal + 1;
                 if (nextHorizontal > maxSpread) continue;
                 enqueue(next, nextHorizontal, false, strength, queue);
             }
         }
 
-        return new Result(hazards.isEmpty(), Set.copyOf(flow), Map.copyOf(hazards), spill[0], blockers[0], fragiles[0],
-                Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions), false);
+        return new Result(hazards.isEmpty() && !unloadedHit[0], Set.copyOf(flow), Map.copyOf(hazards),
+                spill[0], blockers[0], fragiles[0],
+                Set.copyOf(blockerPositions), Set.copyOf(waterPlantPositions), unloadedHit[0]);
     }
 
     private static int sourceNeighborCount(ServerLevel level, BlockPos pos, Fluid fluid) {
@@ -193,9 +201,10 @@ public final class FluidSimulator {
 
     private static boolean canEnter(ServerLevel level, BlockPos pos, Fluid fluid, LitematicSchematic schematic,
                                     BlockPos anchor, Map<BlockPos, String> hazards, int[] spill, int[] blockers,
-                                    int[] fragiles, Set<BlockPos> blockerPositions,
+                                    int[] fragiles, boolean[] unloadedHit, Set<BlockPos> blockerPositions,
                                     Set<BlockPos> waterPlantPositions, Predicate<BlockPos> targetScope) {
         if (!level.isLoaded(pos)) {
+            unloadedHit[0] = true;
             hazards.putIfAbsent(pos, "区块未加载，无法确认流体是否会扩散到这里");
             return false;
         }

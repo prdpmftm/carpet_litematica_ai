@@ -148,7 +148,7 @@ public final class MiningHelper {
                 }
             }
 
-            if (realistic) {
+            if (realistic && solid) {
                 float delta = state.getDestroyProgress(player, level, world);
                 if (delta <= 0.0f) {
                     clear(level, player);
@@ -230,8 +230,9 @@ public final class MiningHelper {
                 continue;
             }
 
-            // 对无需工具且加速无效的方块（speed <= 1.0f），不要白白拿可损坏工具去敲
-            if (!requiresCorrect && damageable && speed <= 1.0f) {
+            // 只有真正需要工具采集或具备挖掘加速（speed > 1.0f）的槽位才参与工具竞选；
+            // 普通非耐久物品留给 safeHandFallbackSlot，避免绕过低耐久工具暂停保护。
+            if (!requiresCorrect && speed <= 1.0f) {
                 continue;
             }
 
@@ -267,10 +268,15 @@ public final class MiningHelper {
                 return new ToolSelection(ToolSelectStatus.LOW_DURABILITY,
                         "当前可用加速工具剩余耐久 ≤ " + minDurability + "，已暂停挖掘以防损坏工具");
             }
-            // 徒手或非耐久物品挖掘：确保主手不是低耐久工具
+            // 徒手或非耐久物品挖掘：确保主手不是低耐久工具；若全包都是耐久物品无法切出空手则暂停保护主手工具
             ItemStack current = player.getMainHandItem();
-            if (!current.isEmpty() && current.isDamageableItem() && safeHandFallbackSlot >= 0) {
-                equipSlotToMainHand(inv, safeHandFallbackSlot);
+            if (!current.isEmpty() && current.isDamageableItem()) {
+                if (safeHandFallbackSlot >= 0) {
+                    equipSlotToMainHand(inv, safeHandFallbackSlot);
+                } else if (minDurability > 0 && (current.getMaxDamage() - current.getDamageValue()) <= minDurability) {
+                    return new ToolSelection(ToolSelectStatus.LOW_DURABILITY,
+                            "主手工具剩余耐久 ≤ " + minDurability + " 且背包无空位可切换，已暂停挖掘保护工具");
+                }
             }
             return new ToolSelection(ToolSelectStatus.OK, "");
         }

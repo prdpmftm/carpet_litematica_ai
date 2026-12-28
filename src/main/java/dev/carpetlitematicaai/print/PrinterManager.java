@@ -81,7 +81,13 @@ public final class PrinterManager {
             }
         }
         JOBS.clear();
+        SupplyPointManager.reset();
         RegionManager.reset();
+        loadedSchematic = null;
+        loadedAnalysis = null;
+        loadedFileName = "";
+        previewNote = "";
+        server = null;
     }
 
     public static void tick(MinecraftServer s) {
@@ -503,7 +509,10 @@ public final class PrinterManager {
         if (!Files.isRegularFile(path)) {
             throw new IOException("恢复失败：找不到原投影 " + saved.schematic());
         }
-        LitematicSchematic schematic = LitematicParser.load(path, saved.schematic());
+        LitematicSchematic rawSchematic = LitematicParser.load(path, saved.schematic());
+        net.minecraft.world.level.block.Rotation rotation = parseRotation(saved.rotation());
+        net.minecraft.world.level.block.Mirror mirror = parseMirror(saved.mirror());
+        LitematicSchematic schematic = rawSchematic.transformed(rotation, mirror);
         RedstoneAnalysis analysis = RedstoneAnalyzer.analyze(schematic);
         RegionClip clip = saved.clip();
         if (clip != null && clip.targets(schematic).isEmpty()) {
@@ -516,8 +525,10 @@ public final class PrinterManager {
         }
         PrinterJob job = new PrinterJob(playerName, schematic, analysis, level, saved.anchor(), clip);
         if (saved.resumePos() != null && !player.blockPosition().equals(saved.resumePos())) {
-            player.teleportTo(saved.resumePos().getX() + 0.5, saved.resumePos().getY(),
-                    saved.resumePos().getZ() + 0.5);
+            BlockPos safeResume = findSafeResumePos(level, saved.resumePos());
+            if (safeResume != null) {
+                player.teleportTo(safeResume.getX() + 0.5, safeResume.getY(), safeResume.getZ() + 0.5);
+            }
         }
         job.restorePersistedState(saved.currentLayer(), saved.finalizing(), saved.placedCount(),
                 saved.brokenCount(), saved.verification(), BuildOrder.parse(saved.buildOrder()),
@@ -533,6 +544,47 @@ public final class PrinterManager {
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
         return job;
+    }
+
+    private static net.minecraft.world.level.block.Rotation parseRotation(String raw) {
+        if (raw == null || raw.isBlank()) return net.minecraft.world.level.block.Rotation.NONE;
+        try {
+            return net.minecraft.world.level.block.Rotation.valueOf(raw);
+        } catch (IllegalArgumentException ignored) {
+            return net.minecraft.world.level.block.Rotation.NONE;
+        }
+    }
+
+    private static net.minecraft.world.level.block.Mirror parseMirror(String raw) {
+        if (raw == null || raw.isBlank()) return net.minecraft.world.level.block.Mirror.NONE;
+        try {
+            return net.minecraft.world.level.block.Mirror.valueOf(raw);
+        } catch (IllegalArgumentException ignored) {
+            return net.minecraft.world.level.block.Mirror.NONE;
+        }
+    }
+
+    /** 恢复传送前校验区块已加载且脚下有落脚点（向下搜寻安全站立点，避免脚手架已拆除后传送悬空摔死）。 */
+    private static BlockPos findSafeResumePos(ServerLevel level, BlockPos savedPos) {
+        if (savedPos == null || !level.isLoaded(savedPos)) return null;
+        if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, savedPos, false)) {
+            return savedPos;
+        }
+        int minY = Math.max(level.getMinY() + 1, savedPos.getY() - 64);
+        for (int y = savedPos.getY() - 1; y >= minY; y--) {
+            BlockPos candidate = new BlockPos(savedPos.getX(), y, savedPos.getZ());
+            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate, false)) {
+                return candidate;
+            }
+        }
+        int maxY = Math.min(level.getMaxY() - 2, savedPos.getY() + 6);
+        for (int y = savedPos.getY() + 1; y <= maxY; y++) {
+            BlockPos candidate = new BlockPos(savedPos.getX(), y, savedPos.getZ());
+            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate, false)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     public static boolean setSupply(String playerName, BlockPos pos) {

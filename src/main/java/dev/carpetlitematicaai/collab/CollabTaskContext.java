@@ -57,7 +57,7 @@ public final class CollabTaskContext {
         this.scopedTargets = Set.copyOf(host.scopedTargets());
         this.lastScopedLayer = host.lastScopedLayer();
         this.fluidCache = host.fluidCache();
-        this.sharedLayer = host.currentLayer();
+        this.sharedLayer = Math.min(host.currentLayer(), Math.max(0, host.lastScopedLayer()));
         this.clearOnly = host.clearOnly();
         this.preClearing = host.preClearing();
         this.clearMinY = host.clearMinY();

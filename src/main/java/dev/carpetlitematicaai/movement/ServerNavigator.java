@@ -93,14 +93,16 @@ public final class ServerNavigator {
     /** 朝目标方块移动，但避开指定站位格（用于头顶受阻或目标与自身身体重合时重选替代站位）。 */
     public Status tickTowardsExcluding(ServerLevel level, BlockPos target, Set<BlockPos> excluded) {
         Set<BlockPos> nextExcluded = (excluded == null || excluded.isEmpty()) ? Set.of() : Set.copyOf(excluded);
-        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        boolean intersectsTarget = player.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(target));
         if (withinInteractReach(target)
                 && !scaffoldDescentActive
                 && !scaffoldAscentActive
                 && !mustExitScaffold(level)
                 && !nextExcluded.contains(feet)
                 && !feet.equals(target)
-                && !feet.above().equals(target)) {
+                && !feet.above().equals(target)
+                && !intersectsTarget) {
             lastFailureReason = "";
             stop();
             return Status.ARRIVED;
@@ -190,6 +192,7 @@ public final class ServerNavigator {
                 return Status.WAITING;
             }
             if (stepJumpAirborne && stepJumpTarget != null) {
+                noMoveTicks++;
                 // 上一格起跳期间保持朝目标格轻推，避免在半空停住落回原位导致原地反复起跳
                 actionPack.lookAt(new Vec3(stepJumpTarget.getX() + 0.5, stepJumpTarget.getY() + 1.0, stepJumpTarget.getZ() + 0.5));
                 actionPack.setForward(0.55f);
@@ -565,7 +568,9 @@ public final class ServerNavigator {
         if (horizontalSq > 1.2 * 1.2 || !ServerPathfinder.isScaffoldingStand(level, feet)) {
             return failScaffoldAscent("脚手架上升偏离柱体");
         }
-        if (player.getY() >= scaffoldAscentTargetY - 0.02) {
+        boolean reachedAscentTop = player.getY() >= scaffoldAscentTargetY + 0.01
+                || (player.onGround() && player.getY() >= scaffoldAscentTargetY - 1e-4);
+        if (reachedAscentTop) {
             int exitIndex = scaffoldAscentExitIndex;
             stopScaffoldAscent();
             if (exitIndex < path.size()) {
@@ -607,37 +612,46 @@ public final class ServerNavigator {
             stopScaffoldAscent();
             return Status.WAITING;
         }
-        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        if (player.onGround() && ServerPathfinder.isStandable(level, feet)
-                && !ServerPathfinder.isScaffoldingStand(level, feet)) {
-            // 已经站到平台/实体支撑上，出口阶段结束；下一 tick 再按交互距离判定到达。
-            scaffoldExitRequired = false;
-            scaffoldExitFromAscent = false;
-            stopContinuousJump();
-            actionPack.setForward(0.0f);
-            return Status.MOVING;
-        }
         if (index < 0 || index >= path.size()) {
             scaffoldExitRequired = false;
             scaffoldExitFromAscent = false;
             stopContinuousJump();
             return Status.WAITING;
         }
-        scaffoldExitTicks++;
         BlockPos exit = path.get(index);
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        boolean reachedExit = feet.equals(exit)
+                || (player.onGround() && ServerPathfinder.isStandable(level, feet)
+                && !ServerPathfinder.isScaffoldingStand(level, feet));
+        if (reachedExit) {
+            // 已经站到目标出口/实体平台上，出口阶段结束；下一 tick 再按交互距离判定到达。
+            scaffoldExitRequired = false;
+            scaffoldExitFromAscent = false;
+            stopContinuousJump();
+            actionPack.setForward(0.0f);
+            return Status.MOVING;
+        }
+        scaffoldExitTicks++;
         double exDx = player.getX() - (exit.getX() + 0.5);
         double exDz = player.getZ() - (exit.getZ() + 0.5);
         double exitHorizontalSq = exDx * exDx + exDz * exDz;
+        boolean inScaffoldCol = ServerPathfinder.isScaffoldingColumnNode(level,
+                BlockPos.containing(player.getX(), player.getY(), player.getZ()));
         boolean jumping = false;
-        if (exit.getY() > feet.getY() && player.getY() < exit.getY() - 0.05
-                && player.onGround()
-                && exitHorizontalSq <= 1.35 * 1.35
-                && !ServerPathfinder.isScaffoldingColumnNode(level, feet)
-                && ServerPathfinder.isHeadClearForJump(level, feet)) {
-            player.jumpFromGround();
-            jumping = true;
+        if (inScaffoldCol && player.getY() < exit.getY() + 0.01) {
+            // 仍在脚手架柱内且尚未高于出口楼面时保持按住跳跃，防止中途下沉卡墙
+            setContinuousJump(true);
+        } else {
+            stopContinuousJump();
+            if (exit.getY() > feet.getY() && player.getY() < exit.getY() - 0.05
+                    && player.onGround()
+                    && exitHorizontalSq <= 1.35 * 1.35
+                    && !inScaffoldCol
+                    && ServerPathfinder.isHeadClearForJump(level, feet)) {
+                player.jumpFromGround();
+                jumping = true;
+            }
         }
-        stopContinuousJump();
         actionPack.setSneaking(false);
         actionPack.setSprinting(false);
         actionPack.setStrafing(0.0f);
@@ -709,13 +723,17 @@ public final class ServerNavigator {
         if (mode == Mode.EXACT) return atCell(goal);
         if (!withinInteractReach(goal)) return false;
         if (excludedStandPositions.isEmpty()) return true;
-        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        return !excludedStandPositions.contains(feet) && !feet.equals(goal) && !feet.above().equals(goal);
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        boolean intersectsGoal = player.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(goal));
+        return !excludedStandPositions.contains(feet) && !feet.equals(goal)
+                && !feet.above().equals(goal) && !intersectsGoal;
     }
 
     private boolean atCell(BlockPos goal) {
-        return player.onGround()
-                && BlockPos.containing(player.getX(), player.getY(), player.getZ()).equals(goal);
+        if (!player.onGround()) return false;
+        BlockPos lifted = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        if (lifted.equals(goal)) return true;
+        return BlockPos.containing(player.getX(), player.getY(), player.getZ()).equals(goal);
     }
 
     public boolean withinInteractReach(BlockPos target) {
@@ -747,7 +765,8 @@ public final class ServerNavigator {
     private boolean recompute(ServerLevel level, BlockPos goal, Mode mode) {
         lastRecomputeBudgetLimited = false;
         if (repathCooldown > 0) return false;
-        BlockPos start = resolveStartFeet(level, BlockPos.containing(player.getX(), player.getY(), player.getZ()));
+        BlockPos start = ServerPathfinder.resolveStandableFeet(level,
+                player.getX(), player.getY(), player.getZ(), true);
         if (start == null) {
             lastFailureReason = "当前站位空间受阻，无法寻路";
             return false;
@@ -791,17 +810,6 @@ public final class ServerNavigator {
         lastFailureReason = "";
         pathFailureStreak = 0;
         return true;
-    }
-
-    private static BlockPos resolveStartFeet(ServerLevel level, BlockPos raw) {
-        if (ServerPathfinder.isStandable(level, raw)) return raw;
-        if (ServerPathfinder.isStandable(level, raw.below())) return raw.below();
-        if (ServerPathfinder.isStandable(level, raw.above())) return raw.above();
-        for (Direction dir : Direction.Plane.HORIZONTAL) {
-            BlockPos side = raw.relative(dir);
-            if (ServerPathfinder.isStandable(level, side)) return side;
-        }
-        return null;
     }
 
     /** 到达后调用：停止所有移动输入（不取消其它 ActionPack 动作）。 */
