@@ -14,21 +14,35 @@ import net.minecraft.world.item.Items;
 public final class MaterialHelper {
     private MaterialHelper() {}
 
+    /** 仅允许空容器/普通材料物品作为建材消耗，严禁把装有物品的潜影盒直接当作方块消耗掉。 */
+    public static boolean isUsableBuildingStack(ItemStack stack) {
+        if (stack.isEmpty()) return false;
+        var container = stack.get(net.minecraft.core.component.DataComponents.CONTAINER);
+        if (container != null && container.nonEmptyStream().findAny().isPresent()) {
+            return false;
+        }
+        return true;
+    }
+
     public static int count(ServerPlayer player, Item item) {
         int total = 0;
         var inventory = player.getInventory();
-        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+        int mainSlots = Math.min(inventory.getContainerSize(), net.minecraft.world.entity.player.Inventory.INVENTORY_SIZE);
+        for (int slot = 0; slot < mainSlots; slot++) {
             ItemStack stack = inventory.getItem(slot);
-            if (!stack.isEmpty() && stack.getItem() == item) total += stack.getCount();
+            if (!stack.isEmpty() && stack.getItem() == item && isUsableBuildingStack(stack)) {
+                total += stack.getCount();
+            }
         }
         return total;
     }
 
     public static boolean consumeOne(ServerPlayer player, Item item) {
         var inventory = player.getInventory();
-        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+        int mainSlots = Math.min(inventory.getContainerSize(), net.minecraft.world.entity.player.Inventory.INVENTORY_SIZE);
+        for (int slot = 0; slot < mainSlots; slot++) {
             ItemStack stack = inventory.getItem(slot);
-            if (!stack.isEmpty() && stack.getItem() == item) {
+            if (!stack.isEmpty() && stack.getItem() == item && isUsableBuildingStack(stack)) {
                 stack.shrink(1);
                 if (stack.isEmpty()) inventory.setItem(slot, ItemStack.EMPTY);
                 inventory.setChanged();
@@ -82,9 +96,9 @@ public final class MaterialHelper {
         int remainingWanted = wantedCount;
         for (int slot = 0; slot < container.getContainerSize() && remainingWanted > 0; slot++) {
             ItemStack stack = container.getItem(slot);
-            if (stack.isEmpty() || stack.getItem() != wanted) continue;
+            if (stack.isEmpty() || stack.getItem() != wanted || !isUsableBuildingStack(stack)) continue;
             int room = capacityFor(player, stack);
-            if (room <= 0) break;
+            if (room <= 0) continue;
             int amount = Math.min(Math.min(stack.getCount(), remainingWanted), room);
             if (amount <= 0) continue;
             ItemStack removed = container.removeItem(slot, amount);

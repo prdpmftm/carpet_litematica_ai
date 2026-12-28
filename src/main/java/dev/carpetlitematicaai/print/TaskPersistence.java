@@ -43,6 +43,8 @@ public final class TaskPersistence {
             String dimension,
             BlockPos anchor,
             BlockPos resumePos,
+            String rotation,
+            String mirror,
             String buildOrder,
             int currentLayer,
             boolean finalizing,
@@ -121,12 +123,18 @@ public final class TaskPersistence {
     public static SavedTask snapshot(PrinterJob job) {
         var player = job.level().getServer().getPlayerList().getPlayerByName(job.playerName());
         BlockPos resumePos = player == null ? null : player.blockPosition();
+        if (resumePos == null) {
+            SavedTask previous = PENDING.get(job.playerName());
+            if (previous != null) resumePos = previous.resumePos();
+        }
         return new SavedTask(
                 job.playerName(),
                 job.schematic().fileName(),
                 job.level().dimension().identifier().toString(),
                 job.anchor(),
                 resumePos,
+                job.schematic().rotation().name(),
+                job.schematic().mirror().name(),
                 job.buildOrder().name(),
                 job.currentLayer(),
                 job.finalizing(),
@@ -168,6 +176,8 @@ public final class TaskPersistence {
         o.addProperty("dimension", task.dimension());
         o.add("anchor", posArray(task.anchor()));
         if (task.resumePos() != null) o.add("playerPos", posArray(task.resumePos()));
+        o.addProperty("rotation", task.rotation() == null ? "NONE" : task.rotation());
+        o.addProperty("mirror", task.mirror() == null ? "NONE" : task.mirror());
         o.addProperty("buildOrder", task.buildOrder());
         o.addProperty("currentLayer", task.currentLayer());
         o.addProperty("finalizing", task.finalizing());
@@ -260,6 +270,8 @@ public final class TaskPersistence {
                 stringOr(o, "dimension", "minecraft:overworld"),
                 anchor,
                 o.has("playerPos") ? readPos(o.get("playerPos")) : null,
+                stringOr(o, "rotation", "NONE"),
+                stringOr(o, "mirror", "NONE"),
                 stringOr(o, "buildOrder", "LAYER_ASC"),
                 intOr(o, "currentLayer", 0),
                 o.has("finalizing") && o.get("finalizing").getAsBoolean(),

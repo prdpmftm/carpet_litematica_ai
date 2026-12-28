@@ -33,11 +33,25 @@ public final class LitematicSchematic {
     private final int pairedMainCount;
     private final int preprocessedPistonCount;
     private final int skippedTargetCount;
+    private final net.minecraft.world.level.block.Rotation rotation;
+    private final net.minecraft.world.level.block.Mirror mirror;
 
     public LitematicSchematic(String name, String author, String description, String fileName,
                               int sizeX, int sizeY, int sizeZ,
                               Map<BlockPos, BlockTarget> targets, List<String> warnings,
                               int regionCount, int tileEntityCount, int entityCount) {
+        this(name, author, description, fileName, sizeX, sizeY, sizeZ, targets, warnings,
+                regionCount, tileEntityCount, entityCount,
+                net.minecraft.world.level.block.Rotation.NONE,
+                net.minecraft.world.level.block.Mirror.NONE);
+    }
+
+    public LitematicSchematic(String name, String author, String description, String fileName,
+                              int sizeX, int sizeY, int sizeZ,
+                              Map<BlockPos, BlockTarget> targets, List<String> warnings,
+                              int regionCount, int tileEntityCount, int entityCount,
+                              net.minecraft.world.level.block.Rotation rotation,
+                              net.minecraft.world.level.block.Mirror mirror) {
         this.name = name;
         this.author = author;
         this.description = description;
@@ -75,6 +89,8 @@ public final class LitematicSchematic {
         this.regionCount = regionCount;
         this.tileEntityCount = tileEntityCount;
         this.entityCount = entityCount;
+        this.rotation = rotation == null ? net.minecraft.world.level.block.Rotation.NONE : rotation;
+        this.mirror = mirror == null ? net.minecraft.world.level.block.Mirror.NONE : mirror;
     }
 
     public String name() { return name; }
@@ -97,6 +113,8 @@ public final class LitematicSchematic {
     public int pairedMainCount() { return pairedMainCount; }
     public int preprocessedPistonCount() { return preprocessedPistonCount; }
     public int skippedTargetCount() { return skippedTargetCount; }
+    public net.minecraft.world.level.block.Rotation rotation() { return rotation; }
+    public net.minecraft.world.level.block.Mirror mirror() { return mirror; }
     public int totalBlocks() { return targets.size(); }
 
     public List<BlockTarget> targetsInLayer(int layer) {
@@ -172,7 +190,7 @@ public final class LitematicSchematic {
         }
         return new LitematicSchematic(name, author, description, fileName,
                 newSizeX, sizeY, newSizeZ, newTargets, warnings,
-                regionCount, tileEntityCount, entityCount);
+                regionCount, tileEntityCount, entityCount, rot, mir);
     }
 
     private static BlockPos transformCoord(int x, int y, int z,

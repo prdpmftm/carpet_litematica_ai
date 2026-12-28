@@ -175,14 +175,10 @@ public final class ScaffoldManager {
                                BlockPos targetWorld, Predicate<BlockPos> forbidden) {
         if (phase != Phase.IDLE) return targetWorld.equals(target);
         mode = Mode.TOWER;
-        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        if (!ServerPathfinder.isStandable(level, start)) {
+        BlockPos start = ServerPathfinder.resolveStandableFeet(level,
+                player.getX(), player.getY(), player.getZ(), false);
+        if (start == null) {
             error = "假人当前不在可站立的方块上，无法开始搭脚手架";
-            startErrorTick = 1;
-            return false;
-        }
-        if (ServerPathfinder.isNarrowTowerSite(level, targetWorld)) {
-            error = "NARROW_SPACE_BLOCKED：目标位于狭窄竖井/低矮夹层，禁止搭脚手架";
             startErrorTick = 1;
             return false;
         }
@@ -198,8 +194,9 @@ public final class ScaffoldManager {
                                      BlockPos targetWorld, BlockPos accessFeet, Predicate<BlockPos> forbidden) {
         if (phase != Phase.IDLE) return false;
         mode = Mode.TOWER;
-        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        if (!ServerPathfinder.isStandable(level, start)) {
+        BlockPos start = ServerPathfinder.resolveStandableFeet(level,
+                player.getX(), player.getY(), player.getZ(), false);
+        if (start == null) {
             error = "假人当前不在可站立的方块上，无法开始搭接入脚手架";
             startErrorTick = 1;
             return false;
@@ -219,7 +216,12 @@ public final class ScaffoldManager {
     private boolean startTower(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
                                BlockPos displayTarget, BlockPos heightTarget, int maxHeight,
                                Predicate<BlockPos> forbidden, boolean access) {
-        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        BlockPos start = ServerPathfinder.resolveStandableFeet(level,
+                player.getX(), player.getY(), player.getZ(), false);
+        if (start == null) {
+            error = "假人当前不在可站立的方块上，无法寻路至脚手架基座";
+            return false;
+        }
         long now = level.getGameTime();
         Predicate<BlockPos> incomingForbidden = forbidden;
         forbidden = pos -> incomingForbidden.test(pos)
@@ -297,8 +299,9 @@ public final class ScaffoldManager {
     public boolean startBridgeToward(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
                                      BlockPos targetWorld, Predicate<BlockPos> forbidden) {
         if (phase != Phase.IDLE) return targetWorld.equals(target);
-        BlockPos start = BlockPos.containing(player.getX(), player.getY(), player.getZ());
-        if (!ServerPathfinder.isStandable(level, start)) {
+        BlockPos start = ServerPathfinder.resolveStandableFeet(level,
+                player.getX(), player.getY(), player.getZ(), false);
+        if (start == null) {
             error = "假人当前不在可站立的方块上，无法开始搭桥";
             return false;
         }
@@ -522,6 +525,26 @@ public final class ScaffoldManager {
                 && feet.getY() >= baseY && feet.getY() <= currentTopY + 1;
     }
 
+    /** 预检是否满足原地加高接入塔的全部条件（含材料、净空与最大高度），供回塔前校验避免无效传送循环。 */
+    public boolean canExtendTowerForAccess(ServerLevel level, ServerPlayer player, BlockPos accessFeet) {
+        if (phase != Phase.READY || mode != Mode.TOWER || base == null || accessFeet == null) return false;
+        if (Math.abs(accessFeet.getX() - towerX) + Math.abs(accessFeet.getZ() - towerZ) != 1) return false;
+        int requiredTop = accessFeet.getY() - 1;
+        if (requiredTop <= currentTopY) return false;
+        if (requiredTop - baseY + 1 > MAX_TOWER_HEIGHT) return false;
+        int needed = requiredTop - currentTopY;
+        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) return false;
+        for (int y = currentTopY + 1; y <= requiredTop; y++) {
+            BlockPos p = baseAt(y);
+            if (!level.isLoaded(p) || !ScaffoldSupport.isScaffoldCellReady(level.getBlockState(p))) return false;
+        }
+        for (int y = requiredTop + 1; y <= requiredTop + 3; y++) {
+            BlockPos p = baseAt(y);
+            if (!level.isLoaded(p) || !level.getBlockState(p).isAir()) return false;
+        }
+        return true;
+    }
+
     /**
      * 已站在塔顶且目标层正上方就是新楼板时，把塔原地加高到楼板顶面，再水平迈入，
      * 而不是拆回地面重搭。{@code accessFeet} 必须是紧邻塔柱的楼板边缘格。
@@ -536,15 +559,7 @@ public final class ScaffoldManager {
             retarget(targetWorld, level.getGameTime());
             return true;
         }
-        if (requiredTop - baseY + 1 > MAX_TOWER_HEIGHT) return false;
-        int needed = requiredTop - currentTopY;
-        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < needed) return false;
-        for (int y = currentTopY + 1; y <= requiredTop; y++) {
-            if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(baseAt(y)))) return false;
-        }
-        for (int y = requiredTop + 1; y <= requiredTop + 3; y++) {
-            if (!level.getBlockState(baseAt(y)).isAir()) return false;
-        }
+        if (!canExtendTowerForAccess(level, player, accessFeet)) return false;
         long now = level.getGameTime();
         this.target = targetWorld.immutable();
         this.topBlockY = requiredTop;
@@ -918,6 +933,7 @@ public final class ScaffoldManager {
         }
 
         BlockPos pos = baseAt(currentTopY);
+        if (!level.isLoaded(pos)) return;
         BlockState state = level.getBlockState(pos);
         if (!state.is(Blocks.SCAFFOLDING)) {
             // 外面已经变掉了（爆炸/被替换）；直接跳过，避免无限循环
@@ -1110,12 +1126,20 @@ public final class ScaffoldManager {
                 }
             }
         }
+        int savedTopY = currentTopY;
         currentTopY = Integer.MIN_VALUE;
         error = null;
         finishTeardown();
-        if (standingOnTower) {
-            // 紧急清理会一次性拆完整座塔；把假人放到基座地面，避免高处坠落伤害。
-            player.teleportTo(towerX + 0.5D, baseY, towerZ + 0.5D);
+        if (standingOnTower && player != null) {
+            // 紧急清理会一次性拆完整座塔；向上寻找最低的安全可站立落点再传送，避免传进实体方块或危险格。
+            int maxScanY = Math.max(baseY, savedTopY + 1);
+            for (int y = baseY; y <= maxScanY; y++) {
+                BlockPos candidate = baseAt(y);
+                if (level.isLoaded(candidate) && ServerPathfinder.isStandable(level, candidate)) {
+                    player.teleportTo(towerX + 0.5D, y, towerZ + 0.5D);
+                    break;
+                }
+            }
         }
     }
 
@@ -1246,7 +1270,7 @@ public final class ScaffoldManager {
     }
 
     private static BlockPos feetCell(ServerPlayer player) {
-        return BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        return BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
     }
 
     private static boolean hasScaffold(ServerPlayer player) {

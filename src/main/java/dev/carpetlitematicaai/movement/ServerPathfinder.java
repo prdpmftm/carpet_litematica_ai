@@ -37,11 +37,11 @@ public final class ServerPathfinder {
     /** 先尝试的低预算近路搜索；找不到时再允许一次高预算搜索。 */
     private static final int NEAR_SEARCH_NODES = 1200;
     /** 每个游戏 tick 所有假人共享的主线程寻路预算。 */
-    private static final int TICK_NODE_BUDGET = 24000;
-    private static final int TICK_SEARCH_BUDGET = 16;
-    /** 单个假人每 tick 最多消耗的寻路预算，防止 1 个卡死假人耗尽全局预算拖垮所有队友。 */
-    private static final int PER_BOT_NODE_BUDGET = 4000;
-    private static final int PER_BOT_SEARCH_BUDGET = 2;
+    private static final int TICK_NODE_BUDGET = 32000;
+    private static final int TICK_SEARCH_BUDGET = 24;
+    /** 单个假人每 tick 最多消耗的寻路预算（必须大于 NEAR+MAX 节点与寻路+脚手架基座搜索之和，避免预算死循环）。 */
+    private static final int PER_BOT_NODE_BUDGET = 6000;
+    private static final int PER_BOT_SEARCH_BUDGET = 8;
     private static long budgetTick = Long.MIN_VALUE;
     private static int tickNodesRemaining;
     private static int tickSearchesRemaining;
@@ -265,8 +265,10 @@ public final class ServerPathfinder {
             }
 
             for (Neighbor neighbor : neighbors(level, current.pos, minX, maxX, minY, maxY, minZ, maxZ)) {
-                // 禁止穿行三面封堵的 1x1 狭窄夹缝/死胡同（除非该格本身就是寻路终点）
-                if (narrowVerticalSides(level, neighbor.pos) >= 3 && !goalTest.test(neighbor.pos)) {
+                // 禁止穿行三面封堵的 1x1 狭窄夹缝/死胡同（除非该格本身就是寻路终点或可攀爬脚手架柱）
+                if (narrowVerticalSides(level, neighbor.pos) >= 3
+                        && !goalTest.test(neighbor.pos)
+                        && !isScaffoldingColumnNode(level, neighbor.pos)) {
                     continue;
                 }
                 int stepCost = neighbor.cost;
@@ -348,10 +350,18 @@ public final class ServerPathfinder {
         }
 
         // 脚手架柱内的直达上下移动；不叠加普通脚手架大额代价，也不当作下落。
+        // 严禁潜行进入下方悬空且无支撑的桥面脚手架，防止直接穿透落入深坑/虚空。
         if (pos.getY() - 1 >= minY
                 && level.getBlockState(pos.below()).is(Blocks.SCAFFOLDING)) {
             BlockPos down = pos.below();
-            if (isStandable(level, down)) result.add(new Neighbor(down, SCAFFOLD_VERTICAL_COST));
+            BlockPos underDown = down.below();
+            boolean supportedUnder = level.isLoaded(underDown)
+                    && (level.getBlockState(underDown).is(Blocks.SCAFFOLDING)
+                    || !level.getBlockState(underDown).getCollisionShape(level, underDown).isEmpty()
+                    || !isDeepDrop(level, underDown, 3));
+            if (supportedUnder && isStandable(level, down)) {
+                result.add(new Neighbor(down, SCAFFOLD_VERTICAL_COST));
+            }
         }
         if (pos.getY() + 1 <= maxY) {
             BlockPos up = pos.above();
@@ -361,6 +371,7 @@ public final class ServerPathfinder {
             }
         }
 
+        double currentSurfaceY = surfaceTopY(level, pos);
         for (Direction dir : CARDINALS) {
             int nx = pos.getX() + dir.getStepX();
             int nz = pos.getZ() + dir.getStepZ();
@@ -408,10 +419,10 @@ public final class ServerPathfinder {
                     }
                 }
             }
-            // 上一格：起跳前必须保证当前站位头顶正上方（pos.above(2)）无碰撞阻挡，避免原地顶头卡死
+            // 上一格：起跳前必须保证当前站位头顶正上方（pos.above(2)）无碰撞阻挡，且实际落差 ≤1.25 格（杜绝下半砖 1.5 格不可能跳跃）
             if (pos.getY() + 1 <= maxY && isHeadClearForJump(level, pos)) {
                 BlockPos up = new BlockPos(nx, pos.getY() + 1, nz);
-                if (isStandable(level, up)) {
+                if (isStandable(level, up) && surfaceTopY(level, up) - currentSurfaceY <= 1.25) {
                     result.add(new Neighbor(up, 16 + hazardPenalty(level, up) + supportPenalty(level, up) + edgePenalty(level, up)));
                 }
             }
@@ -714,6 +725,42 @@ public final class ServerPathfinder {
         }
         return (support.getBlock() instanceof SlabBlock || support.getBlock() instanceof StairBlock)
                 && !support.getCollisionShape(level, belowPos).isEmpty();
+    }
+
+    /** 计算站立格脚下的实际支撑顶面世界 Y 坐标（用于拦截下半砖到整格的 1.5 格不可能跳跃）。 */
+    public static double surfaceTopY(ServerLevel level, BlockPos feet) {
+        BlockPos belowPos = feet.below();
+        if (!level.isLoaded(belowPos)) return feet.getY();
+        var shape = level.getBlockState(belowPos).getCollisionShape(level, belowPos);
+        if (shape.isEmpty()) return feet.getY();
+        return belowPos.getY() + shape.max(Direction.Axis.Y);
+    }
+
+    /**
+     * 解析假人当前真实脚部可站立格：兼容下半砖/灵魂沙/泥巴/耕地/8层雪（player.getY() 略低于整格上沿）
+     * 以及水中脱困起寻（isWaterStandable）。
+     */
+    public static BlockPos resolveStandableFeet(ServerLevel level, double x, double y, double z, boolean allowWater) {
+        BlockPos lifted = BlockPos.containing(x, y + 0.25, z);
+        if (isStandable(level, lifted)) return lifted;
+        BlockPos raw = BlockPos.containing(x, y, z);
+        if (!raw.equals(lifted) && isStandable(level, raw)) return raw;
+        if (isStandable(level, raw.below())) return raw.below();
+        if (isStandable(level, raw.above())) return raw.above();
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos side = raw.relative(dir);
+            if (isStandable(level, side)) return side;
+        }
+        if (allowWater) {
+            if (isWaterStandable(level, raw)) return raw;
+            if (isWaterStandable(level, raw.above())) return raw.above();
+            if (isWaterStandable(level, raw.below())) return raw.below();
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                BlockPos side = raw.relative(dir);
+                if (isWaterStandable(level, side)) return side;
+            }
+        }
+        return null;
     }
 
     public static boolean withinReach(ServerLevel level, BlockPos feet, BlockPos target, double reach) {
