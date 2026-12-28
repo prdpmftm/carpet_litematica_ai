@@ -567,20 +567,20 @@ public final class PrinterManager {
     /** 恢复传送前校验区块已加载且脚下有落脚点（向下搜寻安全站立点，避免脚手架已拆除后传送悬空摔死）。 */
     private static BlockPos findSafeResumePos(ServerLevel level, BlockPos savedPos) {
         if (savedPos == null || !level.isLoaded(savedPos)) return null;
-        if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, savedPos, false)) {
+        if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, savedPos)) {
             return savedPos;
         }
         int minY = Math.max(level.getMinY() + 1, savedPos.getY() - 64);
         for (int y = savedPos.getY() - 1; y >= minY; y--) {
             BlockPos candidate = new BlockPos(savedPos.getX(), y, savedPos.getZ());
-            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate, false)) {
+            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate)) {
                 return candidate;
             }
         }
         int maxY = Math.min(level.getMaxY() - 2, savedPos.getY() + 6);
         for (int y = savedPos.getY() + 1; y <= maxY; y++) {
             BlockPos candidate = new BlockPos(savedPos.getX(), y, savedPos.getZ());
-            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate, false)) {
+            if (dev.carpetlitematicaai.movement.ServerPathfinder.isStandable(level, candidate)) {
                 return candidate;
             }
         }
