@@ -8,6 +8,7 @@ import dev.carpetlitematicaai.analysis.FluidSimulator;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
 import dev.carpetlitematicaai.analysis.RedstoneAnalyzer;
 import dev.carpetlitematicaai.collab.CollabTaskContext;
+import dev.carpetlitematicaai.debug.TempDebugLog;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.LitematicParser;
 import dev.carpetlitematicaai.litematic.LitematicSchematic;
@@ -68,6 +69,7 @@ public final class PrinterManager {
             CarpetLitematicaAiMod.LOGGER.error("无法创建投影目录 {}", schematicsDir, e);
         }
         TaskPersistence.init(s);
+        TempDebugLog.init(s);
         CarpetLitematicaAiMod.LOGGER.info("投影目录（优先 Litematica 目录）：{} | 备用：{}", litematicaSchematicsDir, schematicsDir);
     }
 
@@ -88,6 +90,7 @@ public final class PrinterManager {
         loadedFileName = "";
         previewNote = "";
         server = null;
+        TempDebugLog.shutdown();
     }
 
     public static void tick(MinecraftServer s) {
@@ -110,6 +113,7 @@ public final class PrinterManager {
             } catch (Exception e) {
                 // 绝不让一个坏任务拖垮服务器 tick；直接把异常原因留在任务状态里
                 CarpetLitematicaAiMod.LOGGER.error("打印任务 {} 发生异常，已停止", job.playerName(), e);
+                TempDebugLog.error(job.playerName(), "EXCEPTION", "打印任务 tick 发生未捕获异常", e);
                 job.fail("任务异常：" + e.getClass().getSimpleName() + ": " + e.getMessage());
             } finally {
                 dev.carpetlitematicaai.movement.ServerPathfinder.endBotTick();
@@ -309,6 +313,12 @@ public final class PrinterManager {
         }
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "START", "打印启动 schematic=" + loadedSchematic.fileName()
+                + " anchor=" + anchor.toShortString()
+                + " size=" + loadedSchematic.sizeX() + "x" + loadedSchematic.sizeY() + "x" + loadedSchematic.sizeZ()
+                + " rot=" + loadedSchematic.rotation().name() + " mir=" + loadedSchematic.mirror().name()
+                + " order=" + job.buildOrder().name() + " preClear=" + job.preClearing()
+                + " botPos=" + fake.blockPosition().toShortString());
         return job;
     }
 
@@ -341,6 +351,10 @@ public final class PrinterManager {
         }
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "START_CLEAR", "投影清场启动 schematic=" + loadedSchematic.fileName()
+                + " anchor=" + anchor.toShortString()
+                + " size=" + loadedSchematic.sizeX() + "x" + loadedSchematic.sizeY() + "x" + loadedSchematic.sizeZ()
+                + " botPos=" + fake.blockPosition().toShortString());
         return job;
     }
 
@@ -381,6 +395,8 @@ public final class PrinterManager {
         }
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "START_REGION_CLEAR", "选区清场启动 min=" + min.toShortString()
+                + " max=" + max.toShortString() + " botPos=" + fake.blockPosition().toShortString());
         return job;
     }
 
@@ -456,6 +472,9 @@ public final class PrinterManager {
         }
         JOBS.put(memberName, job);
         TaskPersistence.remove(memberName);
+        TempDebugLog.event(memberName, "JOIN", "加入协作 host=" + hostName
+                + " layer=" + job.currentLayer() + " preClear=" + job.preClearing()
+                + " botPos=" + fake.blockPosition().toShortString());
         return job;
     }
 
@@ -463,6 +482,7 @@ public final class PrinterManager {
         PrinterJob job = JOBS.get(playerName);
         if (job == null || !job.pause()) return false;
         TaskPersistence.remember(job);
+        TempDebugLog.event(playerName, "PAUSE", "任务已暂停 layer=" + job.currentLayer());
         return true;
     }
 
@@ -470,6 +490,7 @@ public final class PrinterManager {
         PrinterJob job = JOBS.get(playerName);
         if (job == null || !job.resume()) return false;
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "RESUME", "任务已继续 layer=" + job.currentLayer());
         return true;
     }
 
@@ -478,6 +499,7 @@ public final class PrinterManager {
         if (job == null) return false;
         job.forceStop();
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "STOP", "任务已手动停止");
         return true;
     }
 
@@ -543,6 +565,11 @@ public final class PrinterManager {
         }
         JOBS.put(playerName, job);
         TaskPersistence.remove(playerName);
+        TempDebugLog.event(playerName, "RESUME_SAVED", "读档恢复 schematic=" + saved.schematic()
+                + " anchor=" + saved.anchor().toShortString()
+                + " rot=" + rotation.name() + " mir=" + mirror.name()
+                + " layer=" + saved.currentLayer() + " finalizing=" + saved.finalizing()
+                + " botPos=" + player.blockPosition().toShortString());
         return job;
     }
 

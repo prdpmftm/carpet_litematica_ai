@@ -49,5 +49,7 @@
   "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.name": "Printer Realistic Mining",
   "carpet_litematica_ai.rule.fakeplayerPrinterRealisticMining.desc": "Auto-equip the best tool, mine with vanilla break progress and durability loss, and pause when inventory is full or tool durability is low.",
   "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.name": "Printer Tool Min Durability",
-  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.desc": "Minimum remaining durability to preserve on tools before pausing mining (0 disables protection)."
+  "carpet_litematica_ai.rule.fakeplayerPrinterToolMinDurability.desc": "Minimum remaining durability to preserve on tools before pausing mining (0 disables protection).",
+  "carpet_litematica_ai.rule.fakeplayerPrinterTempDebugLog.name": "[Temp] Printer Diagnostic Log",
+  "carpet_litematica_ai.rule.fakeplayerPrinterTempDebugLog.desc": "Temporary beta switch: write movement/scaffold/layer/fluid diagnostics to logs/carpet_litematica_ai-temp-debug.log (to be removed after stable release)."
 }
