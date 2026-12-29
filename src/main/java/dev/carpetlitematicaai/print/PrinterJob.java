@@ -32,6 +32,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -173,6 +174,8 @@ public final class PrinterJob {
     private BlockPos proactiveAccessTarget;
     private int nextProactiveAccessScanTick = 0;
     private int activeSinceTick = 0;
+    private BlockPos selfOccupancyTarget;
+    private int selfOccupancyTicks = 0;
     private Item restockItem;
     private SupplyPointManager.SupplyPoint restockSupply;
     private int restockRetryAfter = 0;
@@ -1256,6 +1259,11 @@ public final class PrinterJob {
                 setWait(rel, WaitKind.SOFT, "等待告示牌支撑方块就位");
                 continue;
             }
+            if (!obstacle && supportProbe != null
+                    && PlayerOccupancy.otherPlayerIntersectsSolid(level, world, supportProbe, player)) {
+                setWait(rel, WaitKind.SOFT, "等待其他玩家离开放置格");
+                continue;
+            }
 
             if (obstacle) {
                 if (!PrinterSettings.allowBreak()) {
@@ -1816,35 +1824,79 @@ public final class PrinterJob {
                 setWait(rel, WaitKind.HARD, "放置权限关闭（fakeplayerPrinterAllowPlace=false）");
                 continue;
             }
-            if (!finalizing && hasUnbuiltCrossLayerNeighbor(world)) {
-                // 上一层或下一层仍有未建好的相邻方块/铁轨影响本格铁轨形状：先放行推进到下一层，后续与最终验收再锁定形状
+            if (!RailSupport.supportsReady(level, world, target.state())) {
                 railFixAttempts.remove(rel);
-                setWait(rel, WaitKind.SOFT, "铁轨形状受跨层邻居影响，将在后续层与最终校验时修正");
+                setWait(rel, WaitKind.SOFT, "等待铁轨坡道高端方块就位");
                 continue;
             }
             int attempts = railFixAttempts.merge(rel, 1, Integer::sum);
             if (attempts > MAX_RAIL_FIX_ATTEMPTS) {
                 railFixAttempts.remove(rel);
-                if (!finalizing) {
+                if (!finalizing || hasUnbuiltCrossLayerNeighbor(world)) {
                     setWait(rel, WaitKind.SOFT, "铁轨形状暂被邻居改写，已延后至后续层与最终校验修正");
                 } else {
                     markBlocking(rel, "铁轨形状反复被邻居改写");
                 }
                 continue;
             }
-            BlockState expectedRail = preserveWaterlogged(placementState(target), actual);
-            int railFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
-            boolean updated = level.setBlock(world, expectedRail, railFlags);
-            if (level.getBlockState(world) != expectedRail) {
-                updated = level.setBlock(world, expectedRail, railFlags) || updated;
-            }
-            if (updated || level.getBlockState(world) == expectedRail) {
+            if (lockRailShape(world, target)) {
                 markWorldChanged(world);
                 verifyAfterTick = Math.max(verifyAfterTick, tickCount + 3);
                 scheduleRailChecks(rel, world, target);
             } else {
                 markBlocking(rel, "服务器拒绝修正铁轨形状");
             }
+        }
+    }
+
+    /**
+     * 立即把指定坐标已放置的同类铁轨锁定为投影精确 shape：
+     * 由于旧方块已是同类铁轨（oldState.is(rail)），使用 UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE
+     * 既不会触发 BaseRailBlock.onPlace 的自动重连，也不会干扰相邻铁轨的形状。
+     */
+    private boolean lockRailShape(BlockPos world, BlockTarget target) {
+        if (target == null || target.state() == null || !RailSupport.isRail(target.state())) return false;
+        if (!level.isLoaded(world)) return false;
+        BlockState actual = level.getBlockState(world);
+        if (!RailSupport.isRail(actual) || actual.getBlock() != target.state().getBlock()) return false;
+        if (RailSupport.shapeMatches(actual, target.state())) return true;
+        if (!RailSupport.supportsReady(level, world, target.state())) return false;
+        BlockState expectedRail = preserveRailDynamicProps(placementState(target), actual);
+        int railFlags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
+        boolean updated = level.setBlock(world, expectedRail, railFlags);
+        if (!RailSupport.shapeMatches(level.getBlockState(world), target.state())) {
+            updated = level.setBlock(world, expectedRail, railFlags) || updated;
+        }
+        return updated || RailSupport.shapeMatches(level.getBlockState(world), target.state());
+    }
+
+    /**
+     * 放置任何方块（铁轨或普通相邻方块）后，立即复核周围可能被原版邻居更新掰弯的已放置投影铁轨，
+     * 并用 UPDATE_KNOWN_SHAPE 恢复其投影精确 shape。
+     */
+    private void restoreAdjacentRailShapes(BlockPos centerWorld) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                BlockPos neighborWorld = centerWorld.offset(dir.getStepX(), dy, dir.getStepZ());
+                restoreRailAtIfManaged(neighborWorld);
+            }
+        }
+        restoreRailAtIfManaged(centerWorld.above());
+        restoreRailAtIfManaged(centerWorld.below());
+    }
+
+    private void restoreRailAtIfManaged(BlockPos world) {
+        BlockPos rel = schematic.toRelative(anchor, world);
+        if (rel == null || !scopedTargets.contains(rel)) return;
+        BlockTarget neighbor = schematic.targets().get(rel);
+        if (neighbor == null || neighbor.state() == null || !RailSupport.isRail(neighbor.state())) return;
+        if (!level.isLoaded(world)) return;
+        BlockState actual = level.getBlockState(world);
+        if (!RailSupport.isRail(actual) || actual.getBlock() != neighbor.state().getBlock()) return;
+        if (RailSupport.shapeMatches(actual, neighbor.state())) return;
+        if (lockRailShape(world, neighbor)) {
+            markWorldChanged(world);
+            railCheckDue.putIfAbsent(rel, tickCount + RAIL_RECHECK_TICKS);
         }
     }
 
@@ -1857,6 +1909,18 @@ public final class PrinterJob {
                     actual.getValue(BlockStateProperties.WATERLOGGED));
         }
         return desired;
+    }
+
+    /** 修正铁轨形状时同时保留 WATERLOGGED 与充能 POWERED 状态，只精确锁定 RailShape。 */
+    private static BlockState preserveRailDynamicProps(BlockState desired, BlockState actual) {
+        BlockState out = preserveWaterlogged(desired, actual);
+        if (out != null && actual != null
+                && out.hasProperty(BlockStateProperties.POWERED)
+                && actual.hasProperty(BlockStateProperties.POWERED)) {
+            out = out.setValue(BlockStateProperties.POWERED,
+                    actual.getValue(BlockStateProperties.POWERED));
+        }
+        return out;
     }
 
     /** 根据成对辅半格反推其主半格局部坐标（DOUBLE_UPPER -> 下方；BED_HEAD -> 反朝向）。 */
@@ -2125,15 +2189,16 @@ public final class PrinterJob {
             }
         }
 
+        if (tickCount - activeSinceTick > ACTIVE_STALL_TIMEOUT) {
+            deferReach(rel, player, "单目标执行超时");
+            return;
+        }
+
         if (tryProactiveAccess(rel, player, world)) return;
 
         if (!canInteractNow(world)) {
             if (!PrinterSettings.allowMove()) {
                 abortActive(rel, WaitKind.HARD, "移动权限关闭（fakeplayerPrinterAllowMove=false）");
-                return;
-            }
-            if (tickCount - activeSinceTick > ACTIVE_STALL_TIMEOUT) {
-                deferReach(rel, player, "寻路超时");
                 return;
             }
             ServerNavigator.Status status = navigator.tickTowards(level, world);
@@ -2242,17 +2307,36 @@ public final class PrinterJob {
             if (status != ServerNavigator.Status.ARRIVED) return;
         }
 
-        // 严禁把实体方块（含成对门/床的另一半）直接放进假人碰撞箱，无论是否已建接入塔，防止假人被封进上层楼板或窒息
+        // 严禁把实体方块（含成对门/床的另一半）放进自己或队友碰撞箱，防止假人互相封进楼板/墙体窒息卡死
         if (!obstacle && !scaffolds.isBuilding() && !scaffolds.isTearingDown() && target.state() != null) {
             BlockState placeProbe = placementState(target, waterloggedPhase);
             Companion companion = companionFor(world, target);
+            boolean otherIntersects = PlayerOccupancy.otherPlayerIntersectsSolid(level, world, placeProbe, player)
+                    || (companion != null
+                    && PlayerOccupancy.otherPlayerIntersectsSolid(level, companion.pos(), companion.state(), player));
+            if (otherIntersects) {
+                abortActive(rel, WaitKind.SOFT, "等待其他玩家离开放置格");
+                return;
+            }
             boolean selfIntersects = intersectsPlayer(player, world, placeProbe)
                     || (companion != null && intersectsPlayer(player, companion.pos(), companion.state()));
             if (selfIntersects) {
+                if (!rel.equals(selfOccupancyTarget)) {
+                    selfOccupancyTarget = rel;
+                    selfOccupancyTicks = 0;
+                }
+                selfOccupancyTicks++;
                 TempDebugLog.throttled("selfocc:" + playerName + ":" + rel, tickCount, 20,
                         playerName, "SELF_OCCUPANCY", "target=" + world.toShortString()
                                 + " bot=" + player.blockPosition().toShortString()
+                                + " ticks=" + selfOccupancyTicks
                                 + " onTower=" + scaffolds.isPlayerOnTower(player));
+                if (selfOccupancyTicks > 60) {
+                    selfOccupancyTarget = null;
+                    selfOccupancyTicks = 0;
+                    deferReach(rel, player, "目标占据当前站位，让位超时");
+                    return;
+                }
                 if (scaffolds.isPlayerOnTower(player)) {
                     if (scaffolds.isAccessTower()) {
                         deferReach(rel, player, "目标与当前接入塔站位重合，暂缓放置");
@@ -2265,7 +2349,17 @@ public final class PrinterJob {
                     abortActive(rel, WaitKind.HARD, "目标占据当前站位且移动权限关闭");
                     return;
                 }
-                BlockPos playerFeet = player.blockPosition();
+                BlockPos playerFeet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+                boolean grazingOnly = !playerFeet.equals(world)
+                        && !playerFeet.equals(world.below())
+                        && (companion == null
+                        || (!playerFeet.equals(companion.pos()) && !playerFeet.equals(companion.pos().below())));
+                // 假人只是站在相邻格边缘（碰撞箱探出 0.3 格擦到目标格）：先直接向当前脚下格中心微调一步，2-4 tick 即可让清
+                if (grazingOnly && selfOccupancyTicks <= 15
+                        && ServerPathfinder.isStandable(level, playerFeet)
+                        && navigator.nudgeToCellCenter(playerFeet)) {
+                    return;
+                }
                 Set<BlockPos> excluded = new HashSet<>();
                 excluded.add(playerFeet);
                 excluded.add(world);
@@ -2281,12 +2375,17 @@ public final class PrinterJob {
                 if (stepStatus == ServerNavigator.Status.NO_PATH
                         || intersectsPlayer(player, world, placeProbe)
                         || (companion != null && intersectsPlayer(player, companion.pos(), companion.state()))) {
+                    selfOccupancyTarget = null;
+                    selfOccupancyTicks = 0;
                     if (tryStartEscapeDig(player, world)) {
                         return;
                     }
                     deferReach(rel, player, "目标占据当前站位且无法让位");
                     return;
                 }
+            } else if (rel.equals(selfOccupancyTarget)) {
+                selfOccupancyTarget = null;
+                selfOccupancyTicks = 0;
             }
         }
 
@@ -2414,6 +2513,10 @@ public final class PrinterJob {
         pendingAbortKind = null;
         pendingAbortMessage = "";
         if (activeTarget != null && activeTarget.equals(rel)) activeTarget = null;
+        if (selfOccupancyTarget != null && selfOccupancyTarget.equals(rel)) {
+            selfOccupancyTarget = null;
+            selfOccupancyTicks = 0;
+        }
         proactiveAccessTarget = null;
         stopNavigation();
         nextSelectionScanTick = 0;
@@ -2443,6 +2546,8 @@ public final class PrinterJob {
     private void clearActive(BlockPos rel, WaitKind kind, String message) {
         if (collab != null) collab.releaseTarget(this, rel);
         activeTarget = null;
+        selfOccupancyTarget = null;
+        selfOccupancyTicks = 0;
         proactiveAccessTarget = null;
         mining.clear(level, navigatorPlayer);
         stopNavigation();
@@ -2502,20 +2607,59 @@ public final class PrinterJob {
     // 投影空气区预清理 / 区域挖掘（自上而下，支持多假人分区协作与多轮扫尾）
     // ------------------------------------------------------------------
 
+    private boolean isManagedScaffold(BlockPos world) {
+        if (scaffolds.isManagedBlock(world)) return true;
+        if (collab != null) {
+            for (PrinterJob member : collab.members().values()) {
+                if (member != this && member.scaffolds.isManagedBlock(world)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 天然地形方块：预清理时一律彻底清净，避免因投影恰好用到同种石头/泥土而在坑里留下悬空零散块。 */
+    private static boolean isNaturalTerrainBlock(BlockState state) {
+        return state.is(BlockTags.BASE_STONE_OVERWORLD)
+                || state.is(BlockTags.BASE_STONE_NETHER)
+                || state.is(BlockTags.DIRT)
+                || state.is(BlockTags.SAND)
+                || state.is(BlockTags.SNOW)
+                || state.is(BlockTags.LEAVES)
+                || state.is(BlockTags.LOGS)
+                || state.is(BlockTags.TERRACOTTA)
+                || state.is(BlockTags.ICE)
+                || state.is(Blocks.GRAVEL)
+                || state.is(Blocks.CLAY)
+                || state.is(Blocks.SANDSTONE)
+                || state.is(Blocks.RED_SANDSTONE)
+                || state.is(Blocks.SOUL_SAND)
+                || state.is(Blocks.SOUL_SOIL)
+                || state.is(Blocks.COBBLESTONE)
+                || state.is(Blocks.COBBLED_DEEPSLATE);
+    }
+
     private boolean needsClearAt(BlockPos rel, BlockPos world, BlockState actual) {
-        if (actual.isAir() || FluidTargets.isLiquidBlock(actual) || actual.is(Blocks.SCAFFOLDING)) {
+        if (actual.isAir() || FluidTargets.isLiquidBlock(actual)) {
             return false;
         }
-        if (!clearOnly && dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(actual)) {
+        if (actual.is(Blocks.SCAFFOLDING) && isManagedScaffold(world)) {
             return false;
         }
         if (actual.getDestroySpeed(level, world) < 0.0f) {
             clearSkipped.add(rel);
             return false;
         }
+        if (clearOnly) return true;
+        // 天然地形与积雪/植被一律清理干净，避免在清场坑内残留悬空石头/泥土块
+        if (isNaturalTerrainBlock(actual)
+                || dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(actual)) {
+            return true;
+        }
         BlockTarget target = schematic.targets().get(rel);
         if (target == null) return true;
-        // 已经符合投影要求的方块保留不动（纯选区清场无投影目标，target==null 仍全清）；错误占位方块随本层一并自上而下清净
+        // 非天然地形的已建结构方块（例如中断续建时已放好的熔炉/漏斗/箱子）若完全满足投影则保留
         return !isTargetSatisfied(target, world, actual);
     }
 
@@ -2894,6 +3038,33 @@ public final class PrinterJob {
         nextSelectionScanTick = 0;
         lastSelectWasThrottled = false;
         verifyAfterTick = tickCount + 5;
+        // TODO(release): 正式版后删除。复核预清理结束时区域内是否仍有非空气残留方块并采样记录。
+        boolean firstInCollab = collab == null
+                || (!collab.members().isEmpty() && collab.members().values().iterator().next() == this);
+        if (TempDebugLog.isEnabled() && firstInCollab) {
+            int remain = 0;
+            StringBuilder sample = new StringBuilder();
+            for (int y = clearMaxY; y >= clearMinY; y--) {
+                for (int x = clearMinX; x <= clearMaxX; x++) {
+                    for (int z = clearMinZ; z <= clearMaxZ; z++) {
+                        BlockPos w = anchor.offset(x, y, z);
+                        if (!level.isLoaded(w)) continue;
+                        BlockState st = level.getBlockState(w);
+                        if (st.isAir()) continue;
+                        remain++;
+                        if (remain <= 4) {
+                            if (remain > 1) sample.append(';');
+                            sample.append(w.toShortString()).append('=')
+                                    .append(ItemResolver.blockId(st.getBlock()));
+                        }
+                    }
+                }
+            }
+            if (remain > 0) {
+                TempDebugLog.event(playerName, "CLEAR_REMAIN",
+                        "count=" + remain + " sample=" + sample);
+            }
+        }
         TempDebugLog.event(playerName, "PHASE", "预清理结束 -> 开始逐层打印（清理 " + clearMinedCount + " 格，起始层 Y=" + (anchor.getY() + currentLayer) + "）");
         if (clearMinedCount > 0) {
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 投影区域预清理完成（共清理 {} 格），开始逐层打印",
@@ -3143,11 +3314,18 @@ public final class PrinterJob {
             BlockState now = level.getBlockState(world);
             if (now != expected) return "服务器拒绝放置该状态（目标位置可能被占用或超出世界高度）";
         }
+        // 铁轨首次由空气写入时会触发原版 BaseRailBlock.onPlace 自动重连并掰弯自身及邻轨；
+        // 立刻用 UPDATE_KNOWN_SHAPE 锁定自身与被波及邻轨的投影精确 shape。
+        if (RailSupport.isRail(expected)) {
+            lockRailShape(world, target);
+        }
+        restoreAdjacentRailShapes(world);
         markWorldChanged(world);
         if (companion != null && !level.getBlockState(companion.pos()).equals(companion.state())) {
             if (!level.setBlock(companion.pos(), companion.state(), Block.UPDATE_ALL)) {
                 return "另一半方块放置失败：" + schematic.toRelative(anchor, companion.pos());
             }
+            restoreAdjacentRailShapes(companion.pos());
             markWorldChanged(companion.pos());
         }
 

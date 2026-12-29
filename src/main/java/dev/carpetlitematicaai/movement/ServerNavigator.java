@@ -364,8 +364,10 @@ public final class ServerNavigator {
             return Status.MOVING;
         }
         stopContinuousJump();
-        // 临近虚空/深坑边缘且同层行走（非脚手架、非起跳）时开启原版潜行防坠落，物理杜绝滑落虚空
-        boolean edgeSneak = nearDeepDrop && !onScaffold && !needsJump && !needsParkourJump
+        // 临近虚空/深坑边缘且目标格也靠边缘时开启潜行防坠落；
+        // 若正在从边缘往平台内侧安全格（!isNearDeepDrop(next)）撤回，则取消潜行避免被原版边缘防坠落死锁在 x.00 边界。
+        boolean nextNearDeepDrop = ServerPathfinder.isNearDeepDrop(level, next);
+        boolean edgeSneak = nextNearDeepDrop && !onScaffold && !needsJump && !needsParkourJump
                 && next.getY() == feetY;
         boolean slow = needsJump || narrowNow || corner || nonFullSupport || nearDeepDrop;
         actionPack.lookAt(new Vec3(next.getX() + 0.5, next.getY() + 1.0, next.getZ() + 0.5));
@@ -382,6 +384,29 @@ public final class ServerNavigator {
             }
         }
         return Status.MOVING;
+    }
+
+    /**
+     * 当假人仅因站在相邻格边缘（碰撞箱探出 0.3 格）与目标格重合时，直接向当前脚下格中心微调一步，
+     * 快速让出目标方块碰撞箱，避免长时间卡在 SELF_OCCUPANCY 占住协作租约。
+     */
+    public boolean nudgeToCellCenter(BlockPos cell) {
+        double cx = cell.getX() + 0.5;
+        double cz = cell.getZ() + 0.5;
+        double dx = cx - player.getX();
+        double dz = cz - player.getZ();
+        double distSq = dx * dx + dz * dz;
+        if (distSq <= 0.08 * 0.08) {
+            actionPack.setForward(0.0f);
+            return false;
+        }
+        actionPack.setSneaking(false);
+        actionPack.setSprinting(false);
+        actionPack.setStrafing(0.0f);
+        stopContinuousJump();
+        actionPack.lookAt(new Vec3(cx, player.getEyeY(), cz));
+        actionPack.setForward(0.65f);
+        return true;
     }
 
     private boolean prepareScaffoldDescent(ServerLevel level, BlockPos feet, BlockPos next) {

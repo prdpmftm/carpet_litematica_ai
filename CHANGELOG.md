@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.0.28-beta
+
+### 修复
+
+- **修复区域预清理/清场挖不干净（残留悬空自然地形块、薄雪与旧脚手架）**：
+  - `PrinterJob.needsClearAt()` 不再在预清理时跳过薄雪（`isThinSnow`），不再把上次残留的外部/旧脚手架当作当前任务脚手架跳过（仅豁免本任务及协作队友追踪中的活跃脚手架 `ScaffoldManager.isManagedBlock()`），并且对天然地形方块（石头、深板岩、泥土、草方块、沙子、砂砾、雪、树叶、原木、陶瓦、冰、圆石等）一律彻底挖除，彻底消除因天然石头恰好与投影重合而在清场坑里留下悬空零散块的问题。
+  - 在 `finishPreClear()` 中增加临时诊断采样 `[CLEAR_REMAIN]`（`TODO(release)`，正式版后删除），清场结束若仍有残留方块将直接记录坐标与方块 ID。
+- **修复铁轨放置后形状被掰弯/放错且一直拖到收尾才修**：
+  - `PrinterJob.placeBlock()` 在写入铁轨后立刻调用 `lockRailShape()`（使用 `Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE` 锁定投影精确 `RailShape`，同时保留 `WATERLOGGED` 与 `POWERED` 状态），并在放置任意方块（铁轨或普通邻块）后立即调用 `restoreAdjacentRailShapes()` 修复周边被原版 `BaseRailBlock.onPlace()` / `neighborChanged()` 波及掰弯的已放置投影铁轨。
+  - `PrinterJob.processRailChecks()` 不再因为上层未建（`hasUnbuiltCrossLayerNeighbor`）就直接跳过铁轨形状修正，改为当场锁定精确形状，仅在多次被邻居改写后才延后到后续层与最终校验。
+- **修复多假人协作互相封进墙体/楼板以及 `SELF_OCCUPANCY` 永久卡死**：
+  - 新增 `PlayerOccupancy.otherPlayerIntersectsSolid()` 真实碰撞箱检测，并在 `PrinterJob.selectAndStart()` 与 `tickActive()` 放置任何实体方块（含成对门/床）前拦截与队友碰撞箱重合的放置，彻底杜绝协作队友把假人封进上层实心块导致“当前站位空间受阻，无法寻路”。
+  - `PrinterJob.tickActive()` 将 `ACTIVE_STALL_TIMEOUT` 提升至顶层统一兜底，并为 `SELF_OCCUPANCY` 新增 60 tick（3 秒）让位超时与边缘微调（`ServerNavigator.nudgeToCellCenter()`），彻底消除假人站在相邻格边界（如 `-135.0` 擦到 `-136`）时无限触发 `SELF_OCCUPANCY` 占住协作租约拖死全队的问题。
+  - 细化 `ServerNavigator` 边缘潜行策略（向安全内侧格撤回时不再被原版潜行边缘锁死），并扩展 `ServerPathfinder.resolveStandableFeet()` 的邻域脱困兜底（兼容 `side.above()`、`side.below()` 与对角格）。
+
 ## 0.0.27-beta
 
 ### 修复
