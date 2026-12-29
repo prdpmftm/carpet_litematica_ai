@@ -795,6 +795,18 @@ public final class ServerPathfinder {
             BlockPos side = raw.relative(dir);
             if (isStandable(level, side)) return side;
         }
+        // 兼容站在非标准支撑边缘/狭窄槽口/高一格台阶旁时的脱困起寻
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            BlockPos sideUp = raw.relative(dir).above();
+            if (isStandable(level, sideUp)) return sideUp;
+            BlockPos sideDown = raw.relative(dir).below();
+            if (isStandable(level, sideDown)) return sideDown;
+        }
+        int[][] diags = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        for (int[] d : diags) {
+            BlockPos diag = raw.offset(d[0], 0, d[1]);
+            if (isStandable(level, diag)) return diag;
+        }
         if (allowWater) {
             if (isWaterStandable(level, raw)) return raw;
             if (isWaterStandable(level, raw.above())) return raw.above();

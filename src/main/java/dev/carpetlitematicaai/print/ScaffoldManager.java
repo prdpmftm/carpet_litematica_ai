@@ -1058,6 +1058,10 @@ public final class ScaffoldManager {
         bridgeIndex = 0;
     }
 
+    public boolean isManagedBlock(BlockPos pos) {
+        return pos != null && tracker.isActiveBlock(pos);
+    }
+
     private boolean hasScaffoldBlocks() {
         return mode == Mode.BRIDGE ? !bridgeSupports.isEmpty() : (base != null && currentTopY >= baseY);
     }
