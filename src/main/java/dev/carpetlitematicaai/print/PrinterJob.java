@@ -176,6 +176,7 @@ public final class PrinterJob {
     private int activeSinceTick = 0;
     private BlockPos selfOccupancyTarget;
     private int selfOccupancyTicks = 0;
+    private int nextPitEscapeTick = 0;
     private Item restockItem;
     private SupplyPointManager.SupplyPoint restockSupply;
     private int restockRetryAfter = 0;
@@ -2345,6 +2346,10 @@ public final class PrinterJob {
                         navigator.stop();
                         return;
                     }
+                    if (tryEscapeTrappedPit(player, world, false)) {
+                        retryAfter.remove(rel);
+                        return;
+                    }
                     String error = towerError;
                     if (error == null || error.isBlank()) error = bridgeError;
                     String detail = (navReason == null || navReason.isBlank()) ? "无法到达" : navReason;
@@ -2352,6 +2357,10 @@ public final class PrinterJob {
                     return;
                 }
                 if (tryStartEscapeDig(player, world)) {
+                    return;
+                }
+                if (tryEscapeTrappedPit(player, world, false)) {
+                    retryAfter.remove(rel);
                     return;
                 }
                 deferReach(rel, player, (navReason == null || navReason.isBlank())
@@ -2388,6 +2397,17 @@ public final class PrinterJob {
                 if (selfOccupancyTicks > 60) {
                     selfOccupancyTarget = null;
                     selfOccupancyTicks = 0;
+                    if (PrinterSettings.allowScaffold() && scaffolds.isIdle()
+                            && scaffolds.startEscapeTower(level, player, navigator, world,
+                            Math.max(world.getY(), anchor.getY() + currentLayer))) {
+                        retryAfter.remove(rel);
+                        navigator.stop();
+                        return;
+                    }
+                    if (tryEscapeTrappedPit(player, world, true)) {
+                        retryAfter.remove(rel);
+                        return;
+                    }
                     deferReach(rel, player, "目标占据当前站位，让位超时");
                     return;
                 }
@@ -2432,6 +2452,17 @@ public final class PrinterJob {
                     selfOccupancyTarget = null;
                     selfOccupancyTicks = 0;
                     if (tryStartEscapeDig(player, world)) {
+                        return;
+                    }
+                    if (PrinterSettings.allowScaffold() && scaffolds.isIdle()
+                            && scaffolds.startEscapeTower(level, player, navigator, world,
+                            Math.max(world.getY(), anchor.getY() + currentLayer))) {
+                        retryAfter.remove(rel);
+                        navigator.stop();
+                        return;
+                    }
+                    if (tryEscapeTrappedPit(player, world, true)) {
+                        retryAfter.remove(rel);
                         return;
                     }
                     deferReach(rel, player, "目标占据当前站位且无法让位");
@@ -2826,6 +2857,9 @@ public final class PrinterJob {
                             navigator.stop();
                             return;
                         }
+                    }
+                    if (tryEscapeTrappedPit(player, world, false)) {
+                        return;
                     }
                     deferClearTarget(rel, player);
                     return;
@@ -3232,6 +3266,112 @@ public final class PrinterJob {
             return true;
         }
         return false;
+    }
+
+    /**
+     * 竖井/凹槽终极脱困：当假人陷入 1×1 或狭窄漏斗/箱子/投影墙井底，普通寻路、脱困挖掘与脚手架脱困均无法施展
+     * （例如脚下为漏斗/箱子/铁轨等无法放脚手架的非完整方块，或已被四面已建投影围死且头部占据最后目标格），
+     * 且假人头顶存在连续无阻挡竖直净空柱时，沿竖井上方边缘寻找安全可站立井口平台并脱困，避免全队在单格死锁。
+     */
+    private boolean tryEscapeTrappedPit(ServerPlayer player, BlockPos goalWorld, boolean fromSelfOccupancy) {
+        if (!PrinterSettings.allowMove()) return false;
+        if (tickCount < nextPitEscapeTick) return false;
+        if (scaffolds.isBuilding() || scaffolds.isTearingDown() || scaffolds.isPlayerOnTower(player)) return false;
+        if (!player.onGround() && !player.isInWater()) return false;
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        if (!level.isLoaded(feet)) return false;
+        if (!ServerPathfinder.isPassableBody(level, feet) && ServerPathfinder.isPassableBody(level, feet.above())) {
+            feet = feet.above();
+        }
+        int narrowVert = ServerPathfinder.narrowVerticalSides(level, feet);
+        int narrowAll = ServerPathfinder.narrowSides(level, feet);
+        if (!fromSelfOccupancy && narrowVert < 2 && narrowAll < 3) {
+            return false;
+        }
+        int maxExitY = Math.min(level.getMaxY() - 3, feet.getY() + 8);
+        BlockPos bestRim = null;
+        int bestTier = Integer.MAX_VALUE;
+        double bestDistSq = Double.MAX_VALUE;
+        int[][] diagDirs = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        for (int exitY = feet.getY() + 1; exitY <= maxExitY; exitY++) {
+            BlockPos shaftBody = new BlockPos(feet.getX(), exitY, feet.getZ());
+            BlockPos shaftHead = shaftBody.above();
+            if (!level.isLoaded(shaftBody) || !level.isLoaded(shaftHead)
+                    || !ServerPathfinder.isPassableBody(level, shaftBody)
+                    || !ServerPathfinder.isPassableBody(level, shaftHead)) {
+                break;
+            }
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                BlockPos rim = shaftBody.relative(dir);
+                int tier = scorePitEscapeRim(rim, goalWorld, exitY - feet.getY(), false);
+                if (tier == Integer.MAX_VALUE) continue;
+                double distSq = goalWorld == null ? rim.distSqr(feet) : rim.distSqr(goalWorld);
+                if (tier < bestTier || (tier == bestTier && distSq < bestDistSq)) {
+                    bestTier = tier;
+                    bestDistSq = distSq;
+                    bestRim = rim.immutable();
+                }
+            }
+            for (int[] d : diagDirs) {
+                BlockPos sideA = shaftBody.offset(d[0], 0, 0);
+                BlockPos sideB = shaftBody.offset(0, 0, d[1]);
+                boolean cornerPassable = (ServerPathfinder.isPassableBody(level, sideA)
+                        && ServerPathfinder.isPassableBody(level, sideA.above()))
+                        || (ServerPathfinder.isPassableBody(level, sideB)
+                        && ServerPathfinder.isPassableBody(level, sideB.above()));
+                if (!cornerPassable) continue;
+                BlockPos rim = shaftBody.offset(d[0], 0, d[1]);
+                int tier = scorePitEscapeRim(rim, goalWorld, exitY - feet.getY(), true);
+                if (tier == Integer.MAX_VALUE) continue;
+                double distSq = goalWorld == null ? rim.distSqr(feet) : rim.distSqr(goalWorld);
+                if (tier < bestTier || (tier == bestTier && distSq < bestDistSq)) {
+                    bestTier = tier;
+                    bestDistSq = distSq;
+                    bestRim = rim.immutable();
+                }
+            }
+            // 找到开阔且远离深渊的井口边缘时，优先取最低脱困层，避免无故抬高
+            if (bestRim != null && bestTier < 20) break;
+        }
+        if (bestRim == null) return false;
+        double topY = ServerPathfinder.surfaceTopY(level, bestRim);
+        player.teleportTo(bestRim.getX() + 0.5, topY, bestRim.getZ() + 0.5);
+        navigator.stop();
+        selfOccupancyTarget = null;
+        selfOccupancyTicks = 0;
+        nextPitEscapeTick = tickCount + 40;
+        CarpetLitematicaAiMod.LOGGER.info("假人 {} 触发竖井/凹槽脱困：{} -> {}（目标 {}，selfOcc={}）",
+                playerName, feet.toShortString(), bestRim.toShortString(),
+                goalWorld == null ? "无" : goalWorld.toShortString(), fromSelfOccupancy);
+        // TODO(release): 正式版发布后移除临时调试日志
+        TempDebugLog.event(playerName, "PIT_ESCAPE",
+                "from=" + feet.toShortString() + " to=" + bestRim.toShortString()
+                        + " goal=" + (goalWorld == null ? "null" : goalWorld.toShortString())
+                        + " selfOcc=" + fromSelfOccupancy + " narrowV=" + narrowVert);
+        return true;
+    }
+
+    private int scorePitEscapeRim(BlockPos rim, BlockPos goalWorld, int rise, boolean diagonal) {
+        if (!level.isLoaded(rim)) return Integer.MAX_VALUE;
+        if (goalWorld != null && (rim.equals(goalWorld) || rim.equals(goalWorld.below()))) {
+            return Integer.MAX_VALUE;
+        }
+        if (!ServerPathfinder.isStandable(level, rim)) return Integer.MAX_VALUE;
+        if (level.getBlockState(rim).is(Blocks.SCAFFOLDING)) return Integer.MAX_VALUE;
+        int rimNarrow = ServerPathfinder.narrowVerticalSides(level, rim);
+        if (rimNarrow >= 4) return Integer.MAX_VALUE;
+        boolean deepDrop = ServerPathfinder.isNearDeepDrop(level, rim);
+        int base;
+        if (rimNarrow < 3 && !deepDrop) {
+            base = 0;
+        } else if (rimNarrow < 3) {
+            base = 20;
+        } else if (!deepDrop) {
+            base = 40;
+        } else {
+            base = 60;
+        }
+        return base + rise * 2 + (diagonal ? 1 : 0);
     }
 
     private boolean isInsideWorkBounds(BlockPos world) {
