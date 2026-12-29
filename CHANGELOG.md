@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.0.26-beta
+
+### 新增（临时调试功能，正式版后删除）
+
+- **新增测试期临时诊断日志（`TempDebugLog`）**：
+  - 独立输出至 `logs/carpet_litematica_ai-temp-debug.log`（超过 5 MB 自动轮转备份为 `.old`），默认开启，可通过 Carpet 规则 `/carpet fakeplayerPrinterTempDebugLog false` 随时关闭。
+  - 自动记录任务启停/协作加入/读档恢复、阶段与层推进、脚手架状态切换、寻路 `NO_PATH`、防封进平台自占让位、`DEFERRED_REACH` / 阻塞项、脱困挖掘、未捕获异常堆栈，以及状态变化或停滞时的心跳快照（含坐标、落脚/水中状态、当前目标、层门禁与等待/阻塞样本），并在 `/fakeplayerprint status` 中显示日志路径。
+  - 全部代码均标注 `TODO(release)`，待正式版发布后统一移除。
+
 ## 0.0.25-beta
 
 ### 修复

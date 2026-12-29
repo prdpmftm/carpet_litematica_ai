@@ -105,4 +105,8 @@ public final class PrinterRules {
     @Rule(categories = {CATEGORY, RuleCategory.COMMAND},
             options = {"0", "3", "5", "10", "20"})
     public static int fakeplayerPrinterToolMinDurability = 5;
+
+    /** TODO(release): 正式版后删除。测试期临时诊断日志开关（写入 logs/carpet_litematica_ai-temp-debug.log）。 */
+    @Rule(categories = {CATEGORY, RuleCategory.COMMAND})
+    public static boolean fakeplayerPrinterTempDebugLog = true;
 }

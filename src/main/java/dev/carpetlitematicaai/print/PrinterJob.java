@@ -8,6 +8,7 @@ import dev.carpetlitematicaai.analysis.FluidFlowCache;
 import dev.carpetlitematicaai.analysis.RedstoneAnalysis;
 import dev.carpetlitematicaai.collab.CollabTaskContext;
 import dev.carpetlitematicaai.collab.CollabMode;
+import dev.carpetlitematicaai.debug.TempDebugLog;
 import dev.carpetlitematicaai.litematic.BlockEntityDataSupport;
 import dev.carpetlitematicaai.litematic.BlockTarget;
 import dev.carpetlitematicaai.litematic.FluidTargets;
@@ -231,6 +232,10 @@ public final class PrinterJob {
     private long collabWaitingSince;
     private String collabYieldReason = "";
     private String layerGateNote = "";
+    // TODO(release): 正式版后删除以下临时诊断日志字段
+    private String tempDebugLastSig = "";
+    private int tempDebugLastHeartbeatTick = 0;
+    private ScaffoldManager.Phase tempDebugLastScaffoldPhase = ScaffoldManager.Phase.IDLE;
 
     public PrinterJob(String playerName, LitematicSchematic schematic, RedstoneAnalysis redstone,
                       ServerLevel level, BlockPos anchor, RegionClip regionClip) {
@@ -861,6 +866,7 @@ public final class PrinterJob {
         }
         ServerPathfinder.setSoftObstacles(collab == null ? Set.of() : collab.softObstacles(this));
         tickCollab(fake);
+        recordTempDebugHeartbeat(fake);
 
         if (activeTarget == null && activeClearTarget == null && escapeDigTarget == null
                 && scaffolds.hasPlan() && !scaffolds.isReady()) {
@@ -1887,6 +1893,8 @@ public final class PrinterJob {
         String message = "Carpet Litematica AI：假人 " + playerName + " 的目标 " + world.toShortString()
                 + " 阻塞，已停止继续上一层：" + reason;
         CarpetLitematicaAiMod.LOGGER.warn(message);
+        TempDebugLog.event(playerName, "BLOCKING", "rel=" + rel.toShortString()
+                + " world=" + world.toShortString() + " layer=" + currentLayer + " reason=" + reason);
         if (tickCount - lastBlockingBroadcastTick >= 100) {
             lastBlockingBroadcastTick = tickCount;
             server.getPlayerList().broadcastSystemMessage(Component.literal(message), false);
@@ -2124,6 +2132,10 @@ public final class PrinterJob {
             ServerNavigator.Status status = navigator.tickTowards(level, world);
             if (status == ServerNavigator.Status.NO_PATH) {
                 String navReason = navigator.lastFailureReason();
+                TempDebugLog.throttled("nopath:" + playerName + ":" + rel, tickCount, 40,
+                        playerName, "NO_PATH", "target=" + world.toShortString()
+                                + " bot=" + player.blockPosition().toShortString()
+                                + " scaffold=" + scaffolds.phase() + " reason=" + navReason);
                 if (navReason != null && navReason.contains("预算")) {
                     deferForBudget(rel, player, navReason);
                     return;
@@ -2222,6 +2234,10 @@ public final class PrinterJob {
             boolean selfIntersects = intersectsPlayer(player, world, placeProbe)
                     || (companion != null && intersectsPlayer(player, companion.pos(), companion.state()));
             if (selfIntersects) {
+                TempDebugLog.throttled("selfocc:" + playerName + ":" + rel, tickCount, 20,
+                        playerName, "SELF_OCCUPANCY", "target=" + world.toShortString()
+                                + " bot=" + player.blockPosition().toShortString()
+                                + " onTower=" + scaffolds.isPlayerOnTower(player));
                 if (scaffolds.isPlayerOnTower(player)) {
                     if (scaffolds.isAccessTower()) {
                         deferReach(rel, player, "目标与当前接入塔站位重合，暂缓放置");
@@ -2439,6 +2455,7 @@ public final class PrinterJob {
             waitReasons.remove(rel);
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 目标 {} 多次延后，先跳过继续推进并在后续回填（{}）",
                     playerName, rel.toShortString(), skippedReason);
+            TempDebugLog.event(playerName, "DEFER_SKIP", "rel=" + rel.toShortString() + " " + skippedReason);
             abortActive(rel, WaitKind.HARD, skippedReason);
             return;
         }
@@ -2461,6 +2478,8 @@ public final class PrinterJob {
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 暂时延后目标 {}（DEFERRED_REACH，第 {} 次）：{}",
                     playerName, rel.toShortString(), attempts, msg);
         }
+        TempDebugLog.event(playerName, "DEFER_REACH", "rel=" + rel.toShortString()
+                + " attempts=" + attempts + " reason=" + msg);
         abortActive(rel, WaitKind.DEFERRED_REACH, "暂时不可达：" + msg);
     }
 
@@ -2846,6 +2865,7 @@ public final class PrinterJob {
                     + (clearSkipped.isEmpty() ? "" : "，跳过不可破坏 " + clearSkipped.size() + " 格") + "）";
             String msg = "Carpet Litematica AI：假人 " + playerName + " " + terminalReason;
             CarpetLitematicaAiMod.LOGGER.info(msg);
+            TempDebugLog.event(playerName, "FINISH", terminalReason);
             server.getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
             return;
         }
@@ -2853,6 +2873,7 @@ public final class PrinterJob {
         nextSelectionScanTick = 0;
         lastSelectWasThrottled = false;
         verifyAfterTick = tickCount + 5;
+        TempDebugLog.event(playerName, "PHASE", "预清理结束 -> 开始逐层打印（清理 " + clearMinedCount + " 格，起始层 Y=" + (anchor.getY() + currentLayer) + "）");
         if (clearMinedCount > 0) {
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 投影区域预清理完成（共清理 {} 格），开始逐层打印",
                     playerName, clearMinedCount);
@@ -2951,6 +2972,9 @@ public final class PrinterJob {
             navigator.stop();
             CarpetLitematicaAiMod.LOGGER.info("假人 {} 触发障碍/脱困挖掘 @ {}（目标 {}）",
                     playerName, cand.toShortString(), goalWorld == null ? "无" : goalWorld.toShortString());
+            TempDebugLog.event(playerName, "ESCAPE_DIG", "dig=" + cand.toShortString()
+                    + " goal=" + (goalWorld == null ? "null" : goalWorld.toShortString())
+                    + " bot=" + feet.toShortString());
             return true;
         }
         return false;
@@ -3899,6 +3923,7 @@ public final class PrinterJob {
                 finalSoftCorrected = false;
                 verifyAfterTick = tickCount + 30;
                 stopNavigation();
+                TempDebugLog.event(playerName, "PHASE", "所有层已完成，进入最终校验 finalizing（placed=" + placedCount + " broken=" + brokenCount + "）");
             }
             return;
         }
@@ -3906,6 +3931,8 @@ public final class PrinterJob {
         layerVerifyFailures = 0;
         verifyAfterTick = tickCount;
         softPending.clear();
+        TempDebugLog.event(playerName, "LAYER", "推进至第 " + (currentLayer + 1) + "/" + schematic.sizeY()
+                + " 层（世界 Y=" + (anchor.getY() + currentLayer) + "，placed=" + placedCount + "）");
     }
 
     private void finalizeStep(ServerPlayer player) {
@@ -4016,6 +4043,9 @@ public final class PrinterJob {
     }
 
     private void finish(State finalState, String reason) {
+        TempDebugLog.event(playerName, "FINISH", "state=" + finalState.name()
+                + " placed=" + placedCount + " broken=" + brokenCount
+                + " hardBlocked=" + hardBlocked.size() + " reason=" + reason);
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
@@ -4029,6 +4059,7 @@ public final class PrinterJob {
 
     /** 管理器捕获到未预期异常时调用，保留清晰的失败原因供 status 查看。 */
     public void fail(String reason) {
+        TempDebugLog.event(playerName, "FAIL", reason);
         stopNavigation();
         cleanupScaffolds();
         releaseTickets();
@@ -4338,7 +4369,95 @@ public final class PrinterJob {
         if (!blockEntityNotices.isEmpty()) {
             for (String notice : blockEntityNotices) lines.add("  ! " + notice);
         }
+        if (TempDebugLog.isEnabled()) {
+            lines.add("临时诊断日志：" + TempDebugLog.displayPath() + "（测试版临时功能，正式版后移除）");
+        }
         return lines;
+    }
+
+    /** TODO(release): 正式版后删除。记录脚手架阶段切换与节流后的运行状态快照，便于定位卡死/卡层原因。 */
+    private void recordTempDebugHeartbeat(ServerPlayer player) {
+        if (!TempDebugLog.isEnabled()) return;
+        ScaffoldManager.Phase sPhase = scaffolds.phase();
+        if (sPhase != tempDebugLastScaffoldPhase) {
+            TempDebugLog.event(playerName, "SCAFFOLD",
+                    tempDebugLastScaffoldPhase.name() + " -> " + sPhase.name()
+                            + " base=" + (scaffolds.base() == null ? "null" : scaffolds.base().toShortString())
+                            + " topY=" + scaffolds.currentTopY()
+                            + " built=" + scaffolds.blocksBuilt()
+                            + " access=" + scaffolds.isAccessTower()
+                            + " bot=" + player.blockPosition().toShortString());
+            tempDebugLastScaffoldPhase = sPhase;
+        }
+        if (tickCount - tempDebugLastHeartbeatTick < 40) return;
+
+        String phaseText = preClearing
+                ? ("PRE_CLEAR(Y=" + (anchor.getY() + clearLayer) + ")")
+                : finalizing ? "FINALIZING" : ("LAYER(" + (currentLayer + 1) + "/Y=" + (anchor.getY() + currentLayer) + ")");
+        String navText = navigator == null ? "null"
+                : (navigator.isScaffoldingAscending() ? "ASC"
+                : navigator.isScaffoldingDescending() ? "DESC"
+                : navigator.isScaffoldingExitRequired() ? "EXIT_REQ"
+                : "WALK");
+        BlockPos curWorld = activeWorldTarget();
+        String sig = phaseText + "|" + sPhase.name() + "|" + navText
+                + "|tgt=" + (curWorld == null ? "none" : curWorld.toShortString())
+                + "|restock=" + (restockItem == null ? "none" : restockItem.toString())
+                + "|gate=" + layerGateNote
+                + "|fluid=" + fluidLayerNote
+                + "|wait=" + waitReasons.size()
+                + "|blk=" + blockingIssues.size()
+                + "|hb=" + hardBlocked.size()
+                + "|rail=" + railCheckDue.size()
+                + "|collabWait=" + collabWaitingFor;
+        boolean changed = !sig.equals(tempDebugLastSig);
+        if (!changed && tickCount - tempDebugLastHeartbeatTick < 100) return;
+
+        tempDebugLastSig = sig;
+        tempDebugLastHeartbeatTick = tickCount;
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(changed ? "CHANGE " : "STALL? ")
+                .append(phaseText)
+                .append(" bot=").append(String.format(java.util.Locale.ROOT, "(%.1f,%.2f,%.1f)",
+                        player.getX(), player.getY(), player.getZ()))
+                .append(" g=").append(player.onGround() ? 1 : 0)
+                .append(" w=").append(player.isInWater() ? 1 : 0)
+                .append(" nav=").append(navText)
+                .append(" scaf=").append(sPhase.name());
+        if (scaffolds.base() != null) {
+            sb.append("@").append(scaffolds.base().toShortString())
+                    .append("(top=").append(scaffolds.currentTopY())
+                    .append(",acc=").append(scaffolds.isAccessTower() ? 1 : 0).append(")");
+        }
+        sb.append(" tgt=").append(curWorld == null ? "none" : curWorld.toShortString())
+                .append(" p/b/c=").append(placedCount).append('/').append(brokenCount).append('/').append(clearMinedCount)
+                .append(" wait=").append(waitReasons.size())
+                .append(" blk=").append(blockingIssues.size())
+                .append(" hb=").append(hardBlocked.size());
+        if (!layerGateNote.isBlank()) sb.append(" gate=[").append(layerGateNote).append(']');
+        if (!fluidLayerNote.isBlank()) sb.append(" fluid=[").append(fluidLayerNote).append(']');
+        if (!collabWaitingFor.isBlank()) sb.append(" collabWait=").append(collabWaitingFor);
+        if (!restockNotice.isBlank()) sb.append(" restock=[").append(restockNotice).append(']');
+        if (!blockingIssues.isEmpty()) {
+            sb.append(" blkSample=");
+            int n = 0;
+            for (Map.Entry<BlockPos, String> e : blockingIssues.entrySet()) {
+                if (n++ >= 2) break;
+                if (n > 1) sb.append(';');
+                sb.append(e.getKey().toShortString()).append(':').append(e.getValue());
+            }
+        } else if (!waitReasons.isEmpty()) {
+            sb.append(" waitSample=");
+            int n = 0;
+            for (Map.Entry<BlockPos, WaitInfo> e : waitReasons.entrySet()) {
+                if (n++ >= 3) break;
+                if (n > 1) sb.append(';');
+                sb.append(e.getKey().toShortString()).append('(').append(e.getValue().kind().name()).append("):")
+                        .append(e.getValue().message());
+            }
+        }
+        TempDebugLog.event(playerName, "HEARTBEAT", sb.toString());
     }
 
     private String scaffoldPhaseName() {

@@ -58,4 +58,7 @@ public final class PrinterSettings {
     public static int toolMinDurability() {
         return Math.max(0, Math.min(100, PrinterRules.fakeplayerPrinterToolMinDurability));
     }
+
+    /** TODO(release): 正式版后删除。 */
+    public static boolean tempDebugLog() { return PrinterRules.fakeplayerPrinterTempDebugLog; }
 }
