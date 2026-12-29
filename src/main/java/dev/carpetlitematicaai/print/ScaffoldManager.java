@@ -293,6 +293,91 @@ public final class ScaffoldManager {
     }
 
     /**
+     * 竖井/凹槽脱困脚手架：当假人被四周已建好的投影墙体围困（普通寻路、接入塔、作业塔与脱困挖掘均失败），
+     * 但头顶正上方存在净空空气柱时，允许在当前脚下原位（无视狭窄三面墙限制）垂直搭起临时脚手架爬出井口；
+     * 该塔标记为非接入塔（access=false），脱困后自动回收，绝不破坏任何已建投影方块。
+     */
+    public boolean startEscapeTower(ServerLevel level, ServerPlayer player, ServerNavigator navigator,
+                                    BlockPos displayTarget, int targetLayerWorldY) {
+        if (phase != Phase.IDLE) return false;
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+        if (!level.isLoaded(feet) || !player.onGround()) return false;
+        if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(feet))) return false;
+        if (!Blocks.SCAFFOLDING.defaultBlockState().canSurvive(level, feet)) return false;
+        if (collab != null && collab.isScaffoldReservedByOther(ownerName, feet.getX(), feet.getZ())) {
+            return false;
+        }
+        int maxTopY = Math.min(level.getMaxY() - 3, Math.max(targetLayerWorldY + 1, feet.getY() + 10));
+        maxTopY = Math.min(maxTopY, feet.getY() + 11);
+        int chosenTopY = Integer.MIN_VALUE;
+        for (int topY = feet.getY(); topY <= maxTopY; topY++) {
+            // 保证当前位置到 topY + 3 全部净空（tickBuilding 起跳放置 topY 时需要 topY+1..topY+3 为空气）
+            boolean shaftClear = true;
+            for (int y = feet.getY() + 1; y <= topY + 3; y++) {
+                BlockPos colPos = new BlockPos(feet.getX(), y, feet.getZ());
+                if (!level.isLoaded(colPos) || !level.getBlockState(colPos).isAir()) {
+                    shaftClear = false;
+                    break;
+                }
+            }
+            if (!shaftClear) break;
+            BlockPos exitStand = new BlockPos(feet.getX(), topY + 1, feet.getZ());
+            for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+                BlockPos rim = exitStand.relative(dir);
+                if (ServerPathfinder.isStandable(level, rim)
+                        && ServerPathfinder.narrowVerticalSides(level, rim) < 3) {
+                    chosenTopY = topY;
+                    break;
+                }
+            }
+            if (chosenTopY != Integer.MIN_VALUE) break;
+        }
+        if (chosenTopY == Integer.MIN_VALUE) return false;
+        int height = chosenTopY - feet.getY() + 1;
+        if (height < 1 || height > 12) return false;
+        if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < height) {
+            error = "缺少脱困脚手架（需要 " + height + " 个 minecraft:scaffolding）";
+            return false;
+        }
+        if (collab != null && !reserveColumns(Set.of(feet))) {
+            return false;
+        }
+        this.mode = Mode.TOWER;
+        this.target = displayTarget.immutable();
+        this.base = feet.immutable();
+        this.towerX = feet.getX();
+        this.towerZ = feet.getZ();
+        this.baseY = feet.getY();
+        this.topBlockY = chosenTopY;
+        this.buildY = baseY;
+        this.currentTopY = baseY - 1;
+        this.phase = Phase.TO_BASE;
+        this.error = null;
+        this.phaseTicks = 0;
+        this.jumpIssued = false;
+        this.awaitingLanding = false;
+        this.jumpRetries = 0;
+        this.centerTicks = 0;
+        this.failedThisTower = false;
+        this.accessTower = true;
+        this.cooldown = 0;
+        this.tracked = true;
+        this.bridgePath.clear();
+        this.bridgeNeedsSupport.clear();
+        this.bridgeSupports.clear();
+        this.bridgeIndex = 0;
+        this.lastGameTime = level.getGameTime();
+        this.tracker.onTowerStarted(base, displayTarget, lastGameTime);
+        CarpetLitematicaAiMod.LOGGER.info("假人 {} 陷入竖井/凹槽，原地启动脱困脚手架：基座 {}，高度 {}，顶部 Y={}",
+                player.getName().getString(), feet.toShortString(), height, chosenTopY);
+        // TODO(release): 正式版后删除。
+        dev.carpetlitematicaai.debug.TempDebugLog.event(player.getName().getString(), "ESCAPE_SCAFFOLD",
+                "base=" + feet.toShortString() + " topY=" + chosenTopY + " height=" + height);
+        navigator.stop();
+        return true;
+    }
+
+    /**
      * 尝试为同层/上一层目标搭建水平脚手架桥。只在普通寻路和竖直脚手架都失败后调用。
      * 桥面铺在假人脚下一格，假人沿桥走到交互距离内；桥块会登记到同一 ScaffoldTracker。
      */

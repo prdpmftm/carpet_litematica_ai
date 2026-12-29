@@ -923,8 +923,20 @@ public final class PrinterJob {
             verifyAfterTick = tickCount;
             softPending.clear();
             fluidLayerNote = "";
+            layerGateNote = "";
+            collabWaitingFor = "";
+            collabWaitingSince = 0;
+            collabStalled = false;
+            collabLastProgressAt = now;
             blockingIssues.keySet().removeIf(pos -> pos.getY() < currentLayer);
             blockingRetryAfter.keySet().removeIf(pos -> pos.getY() < currentLayer);
+            // 升层后如果旧接入塔塔顶远低于新楼层且假人已不在塔上，主动回收避免带着 1 格矮塔进入高层
+            if (scaffolds.isReady() && scaffolds.isAccessTower()
+                    && !scaffolds.isPlayerOnTower(player)
+                    && scaffolds.currentTopY() < anchor.getY() + currentLayer - 4) {
+                scaffoldRetainedForNextLayer = false;
+                requestScaffoldTeardown();
+            }
         }
         if (activeTarget != null) {
             if (!collab.refreshTarget(this, activeTarget)) {
@@ -954,9 +966,11 @@ public final class PrinterJob {
         collabLastBroken = brokenCount;
         collabLastScaffoldBlocks = scaffoldBlocks;
         if (now - collabLastProgressAt > PrinterSettings.collabLeaseTicks()) {
-            if (activeTarget != null) {
+            // 仅当当前目标本身已持续占用超过 collabLeaseTicks 且无进展时才让出，
+            // 绝不因此前在层屏障空等导致 collabLastProgressAt 陈旧而在刚认领新目标的第 1 tick 就把目标秒让！
+            if (activeTarget != null && tickCount - activeSinceTick > PrinterSettings.collabLeaseTicks()) {
                 yieldActiveForCollab("长时间无进展，让出租约", true);
-            } else {
+            } else if (activeTarget == null) {
                 collabStalled = true;
             }
         }
@@ -1337,8 +1351,11 @@ public final class PrinterJob {
             nextSelectionScanTick = tickCount + 5;
             if (reusingScaffold) {
                 if (scaffolds.isAccessTower()) {
-                    // 接入塔是多层施工的升降通道；非分层模式或收尾阶段必须回收，避免与 finalizing 互锁。
-                    if (finalizing || !order.usesLayers()) {
+                    // 接入塔是多层施工的升降通道；非分层模式、收尾阶段或塔顶已远低于当前层且假人不在塔上时必须回收。
+                    boolean obsoleteLowAccess = order.usesLayers()
+                            && !scaffolds.isPlayerOnTower(player)
+                            && scaffolds.currentTopY() < anchor.getY() + currentLayer - 4;
+                    if (finalizing || !order.usesLayers() || obsoleteLowAccess) {
                         scaffoldRetainedForNextLayer = false;
                         requestScaffoldTeardown();
                     } else {
@@ -1414,13 +1431,13 @@ public final class PrinterJob {
         }
         activeTarget = best.rel;
         activeSinceTick = tickCount;
-        if (collabLastProgressAt <= 0) {
-            collabLastProgressAt = level.getGameTime();
-            collabLastPosition = new Vec3(player.getX(), player.getY(), player.getZ());
-            collabLastPlaced = placedCount;
-            collabLastBroken = brokenCount;
-            collabLastScaffoldBlocks = scaffolds.blocksBuilt();
-        }
+        // 每次认领新目标都必须无条件重置协作无进展计时，防止层屏障空等后在新层第 1 tick 就把目标秒让
+        collabLastProgressAt = level.getGameTime();
+        collabLastPosition = new Vec3(player.getX(), player.getY(), player.getZ());
+        collabLastPlaced = placedCount;
+        collabLastBroken = brokenCount;
+        collabLastScaffoldBlocks = scaffolds.blocksBuilt();
+        collabStalled = false;
         collabWaitingFor = "";
         collabWaitingSince = 0;
         collabYieldReason = "";
@@ -2289,6 +2306,15 @@ public final class PrinterJob {
                                 targetDy, towerError, bridgeError);
                     }
                     if (tryStartEscapeDig(player, world)) {
+                        return;
+                    }
+                    BlockPos botFeet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+                    if ((ServerPathfinder.narrowVerticalSides(level, botFeet) >= 2
+                            || ServerPathfinder.narrowSides(level, botFeet) >= 3)
+                            && scaffolds.startEscapeTower(level, player, navigator, world,
+                            Math.max(world.getY(), anchor.getY() + currentLayer))) {
+                        retryAfter.remove(rel);
+                        navigator.stop();
                         return;
                     }
                     String error = towerError;
