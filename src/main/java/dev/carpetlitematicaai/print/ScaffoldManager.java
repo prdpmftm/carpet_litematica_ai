@@ -302,52 +302,71 @@ public final class ScaffoldManager {
         if (phase != Phase.IDLE) return false;
         BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
         if (!level.isLoaded(feet) || !player.onGround()) return false;
-        if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(feet))) return false;
-        if (!Blocks.SCAFFOLDING.defaultBlockState().canSurvive(level, feet)) return false;
-        if (collab != null && collab.isScaffoldReservedByOther(ownerName, feet.getX(), feet.getZ())) {
-            return false;
+        List<BlockPos> candidateBases = new ArrayList<>(5);
+        candidateBases.add(feet);
+        for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            BlockPos side = feet.relative(dir);
+            if (ServerPathfinder.isStandable(level, side)) {
+                candidateBases.add(side);
+            }
         }
-        int maxTopY = Math.min(level.getMaxY() - 3, Math.max(targetLayerWorldY + 1, feet.getY() + 10));
-        maxTopY = Math.min(maxTopY, feet.getY() + 11);
+        BlockPos chosenBase = null;
         int chosenTopY = Integer.MIN_VALUE;
-        for (int topY = feet.getY(); topY <= maxTopY; topY++) {
-            // 保证当前位置到 topY + 3 全部净空（tickBuilding 起跳放置 topY 时需要 topY+1..topY+3 为空气）
-            boolean shaftClear = true;
-            for (int y = feet.getY() + 1; y <= topY + 3; y++) {
-                BlockPos colPos = new BlockPos(feet.getX(), y, feet.getZ());
-                if (!level.isLoaded(colPos) || !level.getBlockState(colPos).isAir()) {
-                    shaftClear = false;
-                    break;
-                }
+        for (BlockPos cand : candidateBases) {
+            if (!level.isLoaded(cand)) continue;
+            if (!ScaffoldSupport.isScaffoldCellReady(level.getBlockState(cand))) continue;
+            if (!Blocks.SCAFFOLDING.defaultBlockState().canSurvive(level, cand)) continue;
+            if (collab != null && collab.isScaffoldReservedByOther(ownerName, cand.getX(), cand.getZ())) {
+                continue;
             }
-            if (!shaftClear) break;
-            BlockPos exitStand = new BlockPos(feet.getX(), topY + 1, feet.getZ());
-            for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.Plane.HORIZONTAL) {
-                BlockPos rim = exitStand.relative(dir);
-                if (ServerPathfinder.isStandable(level, rim)
-                        && ServerPathfinder.narrowVerticalSides(level, rim) < 3) {
-                    chosenTopY = topY;
-                    break;
+            int maxTopY = Math.min(level.getMaxY() - 3, Math.max(targetLayerWorldY + 1, cand.getY() + 10));
+            maxTopY = Math.min(maxTopY, cand.getY() + 11);
+            int fallbackTopY = Integer.MIN_VALUE;
+            for (int topY = cand.getY(); topY <= maxTopY; topY++) {
+                boolean shaftClear = true;
+                for (int y = cand.getY() + 1; y <= topY + 3; y++) {
+                    BlockPos colPos = new BlockPos(cand.getX(), y, cand.getZ());
+                    if (!level.isLoaded(colPos) || !level.getBlockState(colPos).isAir()) {
+                        shaftClear = false;
+                        break;
+                    }
                 }
+                if (!shaftClear) break;
+                BlockPos exitStand = new BlockPos(cand.getX(), topY + 1, cand.getZ());
+                for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+                    BlockPos rim = exitStand.relative(dir);
+                    if (!ServerPathfinder.isStandable(level, rim)) continue;
+                    if (ServerPathfinder.narrowVerticalSides(level, rim) < 3) {
+                        chosenBase = cand;
+                        chosenTopY = topY;
+                        break;
+                    }
+                    if (fallbackTopY == Integer.MIN_VALUE) fallbackTopY = topY;
+                }
+                if (chosenTopY != Integer.MIN_VALUE) break;
             }
-            if (chosenTopY != Integer.MIN_VALUE) break;
+            if (chosenTopY == Integer.MIN_VALUE && fallbackTopY != Integer.MIN_VALUE) {
+                chosenBase = cand;
+                chosenTopY = fallbackTopY;
+            }
+            if (chosenBase != null) break;
         }
-        if (chosenTopY == Integer.MIN_VALUE) return false;
-        int height = chosenTopY - feet.getY() + 1;
+        if (chosenBase == null || chosenTopY == Integer.MIN_VALUE) return false;
+        int height = chosenTopY - chosenBase.getY() + 1;
         if (height < 1 || height > 12) return false;
         if (!player.isCreative() && MaterialHelper.count(player, Items.SCAFFOLDING) < height) {
             error = "缺少脱困脚手架（需要 " + height + " 个 minecraft:scaffolding）";
             return false;
         }
-        if (collab != null && !reserveColumns(Set.of(feet))) {
+        if (collab != null && !reserveColumns(Set.of(chosenBase))) {
             return false;
         }
         this.mode = Mode.TOWER;
         this.target = displayTarget.immutable();
-        this.base = feet.immutable();
-        this.towerX = feet.getX();
-        this.towerZ = feet.getZ();
-        this.baseY = feet.getY();
+        this.base = chosenBase.immutable();
+        this.towerX = chosenBase.getX();
+        this.towerZ = chosenBase.getZ();
+        this.baseY = chosenBase.getY();
         this.topBlockY = chosenTopY;
         this.buildY = baseY;
         this.currentTopY = baseY - 1;
@@ -368,11 +387,11 @@ public final class ScaffoldManager {
         this.bridgeIndex = 0;
         this.lastGameTime = level.getGameTime();
         this.tracker.onTowerStarted(base, displayTarget, lastGameTime);
-        CarpetLitematicaAiMod.LOGGER.info("假人 {} 陷入竖井/凹槽，原地启动脱困脚手架：基座 {}，高度 {}，顶部 Y={}",
-                player.getName().getString(), feet.toShortString(), height, chosenTopY);
+        CarpetLitematicaAiMod.LOGGER.info("假人 {} 陷入竖井/凹槽，启动脱困脚手架：基座 {}，高度 {}，顶部 Y={}",
+                player.getName().getString(), chosenBase.toShortString(), height, chosenTopY);
         // TODO(release): 正式版后删除。
         dev.carpetlitematicaai.debug.TempDebugLog.event(player.getName().getString(), "ESCAPE_SCAFFOLD",
-                "base=" + feet.toShortString() + " topY=" + chosenTopY + " height=" + height);
+                "base=" + chosenBase.toShortString() + " topY=" + chosenTopY + " height=" + height);
         navigator.stop();
         return true;
     }
