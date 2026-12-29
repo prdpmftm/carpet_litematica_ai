@@ -40,6 +40,7 @@ public final class CollabTaskContext {
     private final ScaffoldReservationManager scaffoldReservations = new ScaffoldReservationManager();
     private int sharedLayer;
     private final boolean clearOnly;
+    private final boolean freshSitePreClear;
     private boolean preClearing;
     private int sharedClearLayer;
     private final int clearMinY;
@@ -59,6 +60,7 @@ public final class CollabTaskContext {
         this.fluidCache = host.fluidCache();
         this.sharedLayer = Math.min(host.currentLayer(), Math.max(0, host.lastScopedLayer()));
         this.clearOnly = host.clearOnly();
+        this.freshSitePreClear = host.freshSitePreClear();
         this.preClearing = host.preClearing();
         this.clearMinY = host.clearMinY();
         this.clearMaxY = host.clearMaxY();
@@ -72,6 +74,7 @@ public final class CollabTaskContext {
     public FluidFlowCache fluidCache() { return fluidCache; }
     public int sharedLayer() { return sharedLayer; }
     public boolean clearOnly() { return clearOnly; }
+    public boolean freshSitePreClear() { return freshSitePreClear; }
     public boolean preClearing() { return preClearing; }
     public int sharedClearLayer() { return sharedClearLayer; }
     public int clearMinY() { return clearMinY; }

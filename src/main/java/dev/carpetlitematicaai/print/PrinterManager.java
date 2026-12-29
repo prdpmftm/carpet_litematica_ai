@@ -318,6 +318,7 @@ public final class PrinterManager {
                 + " size=" + loadedSchematic.sizeX() + "x" + loadedSchematic.sizeY() + "x" + loadedSchematic.sizeZ()
                 + " rot=" + loadedSchematic.rotation().name() + " mir=" + loadedSchematic.mirror().name()
                 + " order=" + job.buildOrder().name() + " preClear=" + job.preClearing()
+                + " freshSite=" + job.freshSitePreClear()
                 + " botPos=" + fake.blockPosition().toShortString());
         return job;
     }

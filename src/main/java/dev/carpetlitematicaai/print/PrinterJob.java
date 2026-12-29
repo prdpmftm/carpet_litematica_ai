@@ -182,6 +182,7 @@ public final class PrinterJob {
     private int restockStartedTick = 0;
 
     private final boolean clearOnly;
+    private final boolean freshSitePreClear;
     private final int clearMinX;
     private final int clearMaxX;
     private final int clearMinY;
@@ -296,6 +297,9 @@ public final class PrinterJob {
         this.clearMaxZ = regionClip != null ? regionClip.maxLocal().getZ() : Math.max(0, schematic.sizeZ() - 1);
         this.clearLayer = this.clearMaxY;
         this.preClearing = clearOnly || (PrinterSettings.preClearAir() && PrinterSettings.allowBreak());
+        this.freshSitePreClear = collab != null
+                ? collab.freshSitePreClear()
+                : (clearOnly || !this.preClearing || detectFreshSitePreClear());
 
         this.scheduler = new BuildScheduler(schematic, scoped);
         this.scaffolds.setBlockChangeListener(this::markWorldChanged);
@@ -306,6 +310,29 @@ public final class PrinterJob {
             this.scaffolds.setCollab(collab, playerName);
         }
         this.verifyAfterTick = 5;
+    }
+
+    /**
+     * 判断当前施工点是“全新场地”还是“已有部分建好结构的续建点”：
+     * 若投影范围内已有 >= 5 个非天然地形方块（如熔炉、漏斗、箱子、玻璃、红石、铁轨等）与投影一致，
+     * 判定为已有建筑续建点（freshSitePreClear=false），预清理时严格保留所有已满足投影的方块（含蓝冰、灵魂沙、石头等）；
+     * 否则判定为全新场地（freshSitePreClear=true），预清理彻底清空所有非空气方块，绝不在坑内残留悬空石头/泥土块。
+     */
+    private boolean detectFreshSitePreClear() {
+        int craftedBuilt = 0;
+        for (BlockPos rel : scopedTargets) {
+            BlockTarget target = schematic.targets().get(rel);
+            if (target == null || target.state() == null || target.fluid() || target.skipPlacement()) continue;
+            if (isNaturalTerrainBlock(target.state())) continue;
+            BlockPos world = schematic.toWorld(anchor, target);
+            if (!level.isLoaded(world)) continue;
+            BlockState actual = level.getBlockState(world);
+            if (isTargetSatisfied(target, world, actual)) {
+                craftedBuilt++;
+                if (craftedBuilt >= 5) return false;
+            }
+        }
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -322,6 +349,7 @@ public final class PrinterJob {
     public FluidFlowCache fluidCache() { return fluidCache; }
     public CollabTaskContext collab() { return collab; }
     public boolean clearOnly() { return clearOnly; }
+    public boolean freshSitePreClear() { return freshSitePreClear; }
     public boolean preClearing() { return preClearing; }
     public int clearLayer() { return clearLayer; }
     public int clearMinY() { return clearMinY; }
@@ -2677,15 +2705,11 @@ public final class PrinterJob {
             clearSkipped.add(rel);
             return false;
         }
-        if (clearOnly) return true;
-        // 天然地形与积雪/植被一律清理干净，避免在清场坑内残留悬空石头/泥土块
-        if (isNaturalTerrainBlock(actual)
-                || dev.carpetlitematicaai.movement.ScaffoldSupport.isThinSnow(actual)) {
-            return true;
-        }
+        if (clearOnly || freshSitePreClear) return true;
+        // 已有部分建好结构的续建点：完整保留所有已满足投影的方块（含蓝冰、灵魂沙、陶瓦、石头等），
+        // 防止重新 /fpgo 时把底下已建好的机器结构拆掉或卡在被上层封死的深层目标上。
         BlockTarget target = schematic.targets().get(rel);
         if (target == null) return true;
-        // 非天然地形的已建结构方块（例如中断续建时已放好的熔炉/漏斗/箱子）若完全满足投影则保留
         return !isTargetSatisfied(target, world, actual);
     }
 
@@ -2726,7 +2750,7 @@ public final class PrinterJob {
                 clearDeferredThisPass.remove(rel);
                 return;
             }
-            if (tickCount - activeClearSinceTick > ACTIVE_STALL_TIMEOUT) {
+            if (tickCount - activeClearSinceTick > 300) {
                 deferClearTarget(rel, player);
                 return;
             }
@@ -2791,6 +2815,14 @@ public final class PrinterJob {
                         int targetDy = world.getY() - player.blockPosition().getY();
                         if (targetDy >= 0 && targetDy <= 1
                                 && scaffolds.startBridgeToward(level, player, navigator, world, forbidden)) {
+                            navigator.stop();
+                            return;
+                        }
+                        BlockPos botFeet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
+                        if ((ServerPathfinder.narrowVerticalSides(level, botFeet) >= 2
+                                || ServerPathfinder.narrowSides(level, botFeet) >= 3)
+                                && scaffolds.startEscapeTower(level, player, navigator, world,
+                                Math.max(world.getY(), anchor.getY() + clearLayer))) {
                             navigator.stop();
                             return;
                         }

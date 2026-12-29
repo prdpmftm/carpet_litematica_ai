@@ -65,6 +65,6 @@ public final class CarpetLitematicaAiExtension implements CarpetExtension {
 
     @Override
     public String version() {
-        return "0.0.29-beta";
+        return "0.0.30-beta";
     }
 }
