@@ -1,5 +1,23 @@
 # 更新日志
 
+## 0.0.27-beta
+
+### 修复
+
+- **修复假人站在箱子/漏斗/地毯/关闭活板门等非完整方块上无法寻路而彻底僵死**：
+  - `ServerPathfinder.isStandable()` / `hasSolidSupport()` 改为基于真实碰撞箱（`VoxelShape`）判定，全面支持箱子（`0.875`）、漏斗（`1.0`）、灵魂沙、泥巴、耕地/土径、关闭活板门、地毯、红石中继器/比较器、睡莲等可安全站立与通行的方块，同时继续排除栅栏/墙/栅栏门、打开的活板门、玻璃板/铁栏杆、堆肥桶与炼药锅。
+  - `ServerNavigator.tickNavigation()` 修正脚部格 `Y + 0.25` 换算并结合 `ServerPathfinder.surfaceTopY()` 判断 `needsJump`，消除在箱子/漏斗/下半砖上平走时误判起跳或误报“头顶受阻”的问题。
+- **修复 `ServerPathfinder` 静态预算标志残留导致清场与新任务全员僵死 60 秒**：
+  - `ServerPathfinder.beginBotTick()` 与 `ServerNavigator.recompute()` 启动前主动清空 `lastSearchBudgetLimited`，并移除 `PrinterJob.tickPreClear()` 中冗余的静态标志短路，防止某次寻路耗尽预算或起点受阻提前返回后导致后续清场乃至新启动的任务全部卡死。
+- **修复接入塔刚建好就被立刻拆除、原地无限反复搭拆及漏斗旁拆塔 `nav=ASC` 12 秒死锁**：
+  - `PrinterJob.tryProactiveAccess()` 仅在存在比当前塔顶更高的接入平台时才拆除旧接入塔，彻底消除刚搭到最高楼板就在下一 tick 被立刻拆掉重搭的死循环。
+  - `PrinterJob.tickActive()` 与 `tickPreClear()` 在脚手架 `READY` 后仍遇 `NO_PATH` 且无法原地加高时，同步延后当前目标（`deferReach` / `deferClearTarget`），不再停留在同一不可达目标上反复原址重搭。
+  - `ScaffoldManager.tickTeardown()` 拆塔时立即停止残留的脚手架攀爬/下降导航状态，仅在假人位于塔柱上时等待落地，且漏斗安全模式下直接将脚手架安全回收进背包而不强行让已离塔假人爬回塔顶，彻底消除 `nav=ASC + TEARING_DOWN` 12 秒卡死。
+- **修复未真正被困时脱困挖掘破坏投影外天然地形**：
+  - `PrinterJob.tryStartEscapeDig()` 在假人头顶空旷且四周未被三面围堵时，仅允许挖掘投影/清场工作区内的障碍块，不再在投影外空地上胡乱挖坑。
+- **增强临时诊断日志（`TODO(release)`，正式版后删除）**：
+  - 心跳快照新增 `wait=总计(HARD/DEFER/SOFT)` 分类统计与 `navFail=[...]` 失败原因，`waitSample` 优先采样 `HARD` 与 `DEFERRED_REACH`，并新增清场阶段 `CLEAR_NO_PATH` 节流记录。
+
 ## 0.0.26-beta
 
 ### 新增（临时调试功能，正式版后删除）

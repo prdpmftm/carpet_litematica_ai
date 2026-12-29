@@ -914,6 +914,7 @@ public final class ScaffoldManager {
 
     private void tickTeardown(ServerLevel level, ServerPlayer player, ServerNavigator navigator) {
         if (currentTopY < baseY) {
+            if (navigator != null) navigator.stop();
             finishTeardown();
             return;
         }
@@ -921,8 +922,21 @@ public final class ScaffoldManager {
             cooldown--;
             return;
         }
-        // 等假人落到下一层（或地面）再进行下一次拆除
-        if (!player.onGround()) {
+
+        BlockPos pos = baseAt(currentTopY);
+        if (!level.isLoaded(pos)) return;
+        BlockPos standing = feetCell(player);
+        boolean onColumn = standing.getX() == pos.getX() && standing.getZ() == pos.getZ();
+
+        // 拆塔期间如果 navigator 残留了脚手架攀爬/下降状态，立即停止，避免按住持续跳跃导致 !onGround 死锁 12 秒
+        if (navigator != null && (navigator.isScaffoldingAscending()
+                || navigator.isScaffoldingDescending()
+                || navigator.isScaffoldingExitRequired())) {
+            navigator.stop();
+        }
+
+        // 仅当假人正位于脚手架柱上时，才等待假人落到下一层/地面再进行下一次拆除
+        if (onColumn && !player.onGround()) {
             if (phaseTicks > TEARDOWN_TIMEOUT) {
                 if (navigator != null) navigator.stop();
                 failedThisTower = true;
@@ -932,22 +946,26 @@ public final class ScaffoldManager {
             return;
         }
 
-        BlockPos pos = baseAt(currentTopY);
-        if (!level.isLoaded(pos)) return;
         BlockState state = level.getBlockState(pos);
         if (!state.is(Blocks.SCAFFOLDING)) {
             // 外面已经变掉了（爆炸/被替换）；直接跳过，避免无限循环
             tracker.onScaffoldRemoved(base, pos, level.getGameTime());
             currentTopY--;
             phaseTicks = 0;
-            if (currentTopY < baseY) finishTeardown();
+            if (currentTopY < baseY) {
+                if (navigator != null) navigator.stop();
+                finishTeardown();
+            }
             return;
         }
         if (!tracker.isActiveBlock(pos)) {
             // 这里已经变成投影自带/外部脚手架，不能当作本任务临时脚手架回收。
             currentTopY--;
             phaseTicks = 0;
-            if (currentTopY < baseY) finishTeardown();
+            if (currentTopY < baseY) {
+                if (navigator != null) navigator.stop();
+                finishTeardown();
+            }
             return;
         }
         if (PlayerOccupancy.otherPlayerOnColumnAtOrAbove(level, pos, player)
@@ -972,22 +990,8 @@ public final class ScaffoldManager {
 
         boolean nearHopper = PrinterSettings.hopperSafeScaffold() && HopperSafety.nearHopperForScaffold(level, pos);
         if (nearHopper) {
-            // 谨慎模式：假人必须紧贴/站在该格上方，背包必须先腾出空间，然后逐格直接回收
-            BlockPos standing = feetCell(player);
-            if (!standing.equals(pos.above())) {
-                // 40 tick 仍未站到正上方时尝试低速对齐；160 tick 仍不行就中止等待，
-                // 避免漏斗旁卡死整整 60 秒。
-                if (phaseTicks > HOPPER_ALIGN_AFTER && navigator != null) {
-                    navigator.tickToCell(level, pos.above());
-                }
-                if (phaseTicks > HOPPER_ALIGN_TIMEOUT) {
-                    if (navigator != null) navigator.stop();
-                    failedThisTower = true;
-                    error = "漏斗附近拆除脚手架时假人未能紧贴脚手架";
-                    finishTeardown();
-                }
-                return;
-            }
+            // 漏斗安全模式：移除方块后直接塞进背包、绝不生成 ItemEntity；
+            // 仅要求背包有空位（若假人已离开塔柱则无需冒险爬回塔顶，避免与 nav=ASC 互锁）。
             if (!player.isCreative() && !MaterialHelper.canAccept(player, new ItemStack(Items.SCAFFOLDING))) {
                 if (phaseTicks > TEARDOWN_TIMEOUT) {
                     if (navigator != null) navigator.stop();
