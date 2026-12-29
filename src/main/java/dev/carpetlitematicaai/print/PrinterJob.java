@@ -1582,7 +1582,7 @@ public final class PrinterJob {
         if (!PrinterSettings.allowScaffold() || scaffolds.isTearingDown()) return false;
         if (canInteractNow(world)) return false;
         if (world.getY() <= player.blockPosition().getY() + 1) return false;
-        if (rel.equals(proactiveAccessTarget) && !scaffolds.isAccessTower()) return false;
+        if (rel.equals(proactiveAccessTarget)) return false;
         if (scaffolds.hasPlan() && !scaffolds.isReady()) return false;
         if (!scaffolds.isAccessTower() && tickCount < nextProactiveAccessScanTick) return false;
         nextProactiveAccessScanTick = tickCount + 15;
@@ -1590,6 +1590,10 @@ public final class PrinterJob {
         if (candidates.isEmpty()) {
             proactiveAccessTarget = rel;
             return false;
+        }
+        int maxCandidateTopY = Integer.MIN_VALUE;
+        for (BlockPos accessFeet : candidates) {
+            maxCandidateTopY = Math.max(maxCandidateTopY, accessFeet.getY() - 1);
         }
         if (scaffolds.hasPlan()) {
             if (scaffolds.isPlayerOnTower(player)) {
@@ -1604,11 +1608,13 @@ public final class PrinterJob {
                         }
                     }
                 }
-                // 塔顶比目标层低 2 格以上且当前位置无法继续原地加高：拆掉旧矮塔以便另寻高处基座
-                if (world.getY() - 2 > scaffolds.currentTopY()) {
+                // 仅当确实存在更高的接入平台（能搭出比当前塔顶更高的接入塔）时，才拆除旧矮塔重选基座；
+                // 否则保留当前接入塔，避免刚搭到最高平台就在下一 tick 被立刻拆掉形成死循环。
+                if (world.getY() - 2 > scaffolds.currentTopY() && maxCandidateTopY > scaffolds.currentTopY()) {
                     requestScaffoldTeardown();
                     return true;
                 }
+                proactiveAccessTarget = rel;
                 return false;
             }
             if (scaffolds.isAccessTower()) {
@@ -1634,11 +1640,12 @@ public final class PrinterJob {
                         }
                     }
                 }
-                // 旧接入塔比目标层低且无法加高：拆除旧塔，防止永远停在低层脚手架
-                if (world.getY() - 2 > scaffolds.currentTopY()) {
+                // 同上：仅当确实存在更高的接入平台时才拆旧接入塔，避免刚登顶就被拆塔重搭死循环
+                if (world.getY() - 2 > scaffolds.currentTopY() && maxCandidateTopY > scaffolds.currentTopY()) {
                     requestScaffoldTeardown();
                     return true;
                 }
+                proactiveAccessTarget = rel;
                 return false;
             }
             requestScaffoldTeardown();
@@ -2140,7 +2147,8 @@ public final class PrinterJob {
                     deferForBudget(rel, player, navReason);
                     return;
                 }
-                // 已就位的塔优先原地加高服务当前层；若够不到且无法原地加高，直接拆除旧矮塔重选新基座。
+                // 已就位的塔优先原地加高服务当前层；若够不到且无法原地加高，
+                // 必须同时延后当前目标（deferReach），绝不只拆塔不换目标导致原址反复重搭死循环。
                 if (scaffolds.isReady()) {
                     if (scaffolds.isPlayerOnTower(player)
                             && world.getY() - 2 > scaffolds.currentTopY()
@@ -2149,7 +2157,14 @@ public final class PrinterJob {
                         return;
                     }
                     if (!canInteractNow(world)) {
-                        requestScaffoldTeardown();
+                        if (scaffolds.isAccessTower()) {
+                            if (world.getY() - 4 > scaffolds.currentTopY()) {
+                                requestScaffoldTeardown();
+                            }
+                            deferReach(rel, player, "借接入塔就位后仍无法到达目标");
+                        } else {
+                            deferReach(rel, player, "脚手架就位后仍无法到达目标");
+                        }
                         return;
                     }
                 }
@@ -2564,10 +2579,13 @@ public final class PrinterJob {
                 }
                 ServerNavigator.Status status = navigator.tickTowards(level, world);
                 if (status == ServerNavigator.Status.NO_PATH) {
-                    if (ServerPathfinder.lastSearchBudgetLimited()) {
-                        return;
-                    }
-                    // 已有就位脚手架但够不到新目标：优先原地加高，否则立刻回收旧塔避免卡住
+                    // TODO(release): 正式版后删除。记录清场阶段寻路失败原因。
+                    TempDebugLog.throttled("clear_nopath:" + playerName + ":" + rel, tickCount, 40,
+                            playerName, "CLEAR_NO_PATH", "target=" + world.toShortString()
+                                    + " bot=" + player.blockPosition().toShortString()
+                                    + " scaffold=" + scaffolds.phase()
+                                    + " reason=" + navigator.lastFailureReason());
+                    // 已有就位脚手架但够不到新目标：优先原地加高，否则按需回收旧塔并延后当前目标避免原地重搭死循环
                     if (scaffolds.isReady()) {
                         if (scaffolds.isPlayerOnTower(player)
                                 && world.getY() - 2 > scaffolds.currentTopY()
@@ -2575,7 +2593,10 @@ public final class PrinterJob {
                             navigator.stop();
                             return;
                         }
-                        requestScaffoldTeardown();
+                        if (!scaffolds.isAccessTower() || world.getY() - 4 > scaffolds.currentTopY()) {
+                            requestScaffoldTeardown();
+                        }
+                        deferClearTarget(rel, player);
                         return;
                     }
                     if (tryStartEscapeDig(player, world)) {
@@ -2925,6 +2946,8 @@ public final class PrinterJob {
         if (!PrinterSettings.autoDigEscape() || !PrinterSettings.allowBreak()) return false;
         if (scaffolds.isBuilding() || scaffolds.isTearingDown() || scaffolds.isPlayerOnTower(player)) return false;
         BlockPos feet = player.blockPosition();
+        boolean trapped = !ServerPathfinder.isHeadClearForJump(level, feet)
+                || ServerPathfinder.narrowVerticalSides(level, feet) >= 3;
         List<BlockPos> candidates = new ArrayList<>(12);
 
         // 1. 头顶正上方（feet + 2）有非投影方块挡住起跳时优先清理
@@ -2966,6 +2989,8 @@ public final class PrinterJob {
 
         for (BlockPos cand : candidates) {
             if (tickCount < escapeDigCooldown.getOrDefault(cand, 0)) continue;
+            // 未真正被困（头顶空旷且四周未被围堵）时，严禁破坏投影/清场范围外的天然地形
+            if (!trapped && !isInsideWorkBounds(cand)) continue;
             if (!canSafelyDigObstruction(player, cand)) continue;
             escapeDigTarget = cand.immutable();
             escapeDigSinceTick = tickCount;
@@ -2974,10 +2999,19 @@ public final class PrinterJob {
                     playerName, cand.toShortString(), goalWorld == null ? "无" : goalWorld.toShortString());
             TempDebugLog.event(playerName, "ESCAPE_DIG", "dig=" + cand.toShortString()
                     + " goal=" + (goalWorld == null ? "null" : goalWorld.toShortString())
-                    + " bot=" + feet.toShortString());
+                    + " bot=" + feet.toShortString() + " trapped=" + trapped);
             return true;
         }
         return false;
+    }
+
+    private boolean isInsideWorkBounds(BlockPos world) {
+        int lx = world.getX() - anchor.getX();
+        int ly = world.getY() - anchor.getY();
+        int lz = world.getZ() - anchor.getZ();
+        return lx >= clearMinX && lx <= clearMaxX
+                && ly >= clearMinY && ly <= clearMaxY
+                && lz >= clearMinZ && lz <= clearMaxZ;
     }
 
     private boolean canSafelyDigObstruction(ServerPlayer player, BlockPos world) {
@@ -4430,11 +4464,25 @@ public final class PrinterJob {
                     .append("(top=").append(scaffolds.currentTopY())
                     .append(",acc=").append(scaffolds.isAccessTower() ? 1 : 0).append(")");
         }
+        int hardWait = 0;
+        int deferWait = 0;
+        int softWait = 0;
+        for (WaitInfo info : waitReasons.values()) {
+            switch (info.kind()) {
+                case HARD -> hardWait++;
+                case DEFERRED_REACH -> deferWait++;
+                case SOFT -> softWait++;
+            }
+        }
         sb.append(" tgt=").append(curWorld == null ? "none" : curWorld.toShortString())
                 .append(" p/b/c=").append(placedCount).append('/').append(brokenCount).append('/').append(clearMinedCount)
                 .append(" wait=").append(waitReasons.size())
+                .append('(').append(hardWait).append('/').append(deferWait).append('/').append(softWait).append(')')
                 .append(" blk=").append(blockingIssues.size())
                 .append(" hb=").append(hardBlocked.size());
+        if (navigator != null && !navigator.lastFailureReason().isBlank()) {
+            sb.append(" navFail=[").append(navigator.lastFailureReason()).append(']');
+        }
         if (!layerGateNote.isBlank()) sb.append(" gate=[").append(layerGateNote).append(']');
         if (!fluidLayerNote.isBlank()) sb.append(" fluid=[").append(fluidLayerNote).append(']');
         if (!collabWaitingFor.isBlank()) sb.append(" collabWait=").append(collabWaitingFor);
@@ -4450,11 +4498,18 @@ public final class PrinterJob {
         } else if (!waitReasons.isEmpty()) {
             sb.append(" waitSample=");
             int n = 0;
-            for (Map.Entry<BlockPos, WaitInfo> e : waitReasons.entrySet()) {
-                if (n++ >= 3) break;
-                if (n > 1) sb.append(';');
-                sb.append(e.getKey().toShortString()).append('(').append(e.getValue().kind().name()).append("):")
-                        .append(e.getValue().message());
+            // 优先采样 HARD 和 DEFERRED_REACH，避免大量 SOFT 流体等待把真正卡住的原因淹没
+            WaitKind[] priorityOrder = {WaitKind.HARD, WaitKind.DEFERRED_REACH, WaitKind.SOFT};
+            for (WaitKind kind : priorityOrder) {
+                for (Map.Entry<BlockPos, WaitInfo> e : waitReasons.entrySet()) {
+                    if (e.getValue().kind() != kind) continue;
+                    if (n >= 3) break;
+                    if (n > 0) sb.append(';');
+                    sb.append(e.getKey().toShortString()).append('(').append(kind.name()).append("):")
+                            .append(e.getValue().message());
+                    n++;
+                }
+                if (n >= 3) break;
             }
         }
         TempDebugLog.event(playerName, "HEARTBEAT", sb.toString());

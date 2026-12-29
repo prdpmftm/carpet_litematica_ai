@@ -3,13 +3,13 @@ package dev.carpetlitematicaai.movement;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.SlabBlock;
-import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -67,6 +67,7 @@ public final class ServerPathfinder {
         botNodesRemaining = PER_BOT_NODE_BUDGET;
         botSearchesRemaining = PER_BOT_SEARCH_BUDGET;
         perBotBudgetActive = true;
+        lastSearchBudgetLimited = false;
     }
 
     /** 结束当前假人的独立寻路配额作用域。 */
@@ -82,6 +83,11 @@ public final class ServerPathfinder {
     /** 最近一次公开寻路是否因为本 tick 的全局/单假人节点或搜索预算耗尽而提前中止。 */
     public static boolean lastSearchBudgetLimited() {
         return lastSearchBudgetLimited;
+    }
+
+    /** 在未触发公开 A* 搜索（如起点解析失败提前返回）前清空残留的预算耗尽标志，避免误判卡死。 */
+    public static void clearLastSearchBudgetLimited() {
+        lastSearchBudgetLimited = false;
     }
 
     private static void beginPublicSearch() {
@@ -651,22 +657,20 @@ public final class ServerPathfinder {
         if (!level.isLoaded(feet)) return false;
         BlockState feetState = level.getBlockState(feet);
         boolean snowAtFeet = ScaffoldSupport.isSnowLayer(feetState);
-        if (!snowAtFeet && !isBodySpace(level, feet)) return false;
+        boolean lowWalkableAtFeet = !snowAtFeet && isLowWalkableFeetBlock(level, feet, feetState);
+        if (!snowAtFeet && !lowWalkableAtFeet && !isBodySpace(level, feet)) return false;
         if (!isBodySpace(level, feet.above())) return false;
         BlockPos belowPos = feet.below();
         if (!level.isLoaded(belowPos)) return false;
         BlockState support = level.getBlockState(belowPos);
-        if (support.is(Blocks.MAGMA_BLOCK) || support.is(Blocks.CACTUS) || support.is(Blocks.SWEET_BERRY_BUSH)) {
+        if (isHazardBlock(support) || support.getFluidState().is(FluidTags.LAVA)) {
             return false;
         }
-        if (ScaffoldSupport.isFullSnowSupport(support)) return true;
-        if (support.isFaceSturdy(level, belowPos, Direction.UP)
-                || support.is(Blocks.SCAFFOLDING)) {
+        // 底部关闭活板门/睡莲等具备宽碰撞面的低矮块可自支撑（即使下方是空气或水）
+        if (lowWalkableAtFeet && isSelfSupportingLowBlock(level, feet, feetState)) {
             return true;
         }
-        // 下半砖/楼梯的顶面不是完整实心面，但玩家实际可以站在其上。
-        return (support.getBlock() instanceof SlabBlock || support.getBlock() instanceof StairBlock)
-                && !support.getCollisionShape(level, belowPos).isEmpty();
+        return hasSolidSupport(level, belowPos, support);
     }
 
     /** 校验从当前脚部格起跳或向上垫脚手架时，头顶正上方（feet + 2）是否无碰撞阻挡（允许上层非岩浆水）。 */
@@ -717,21 +721,61 @@ public final class ServerPathfinder {
         return hasSolidSupport(level, belowPos, support);
     }
 
+    private static boolean isLowWalkableFeetBlock(ServerLevel level, BlockPos pos, BlockState state) {
+        if (isHazardBlock(state) || !state.getFluidState().isEmpty()) return false;
+        if (state.is(BlockTags.FENCES) || state.is(BlockTags.WALLS) || state.is(BlockTags.FENCE_GATES)) {
+            return false;
+        }
+        VoxelShape shape = state.getCollisionShape(level, pos);
+        if (shape.isEmpty()) return false;
+        // 地毯(0.0625)、睡莲(0.09375)、中继器/比较器(0.125)、底部关闭活板门(0.1875)等低矮碰撞块：
+        // 站入后头顶仍在 feet.above() 内（0.1875 + 1.8 = 1.9875 < 2.0），不影响正常通行。
+        return shape.max(Direction.Axis.Y) <= 0.1875 + 1e-4;
+    }
+
+    private static boolean isSelfSupportingLowBlock(ServerLevel level, BlockPos pos, BlockState state) {
+        VoxelShape shape = state.getCollisionShape(level, pos);
+        if (shape.isEmpty()) return false;
+        double sizeX = shape.max(Direction.Axis.X) - shape.min(Direction.Axis.X);
+        double sizeZ = shape.max(Direction.Axis.Z) - shape.min(Direction.Axis.Z);
+        return sizeX >= 0.75 && sizeZ >= 0.75;
+    }
+
     private static boolean hasSolidSupport(ServerLevel level, BlockPos belowPos, BlockState support) {
+        if (isHazardBlock(support)) return false;
         if (ScaffoldSupport.isFullSnowSupport(support)) return true;
         if (support.isFaceSturdy(level, belowPos, Direction.UP)
                 || support.is(Blocks.SCAFFOLDING)) {
             return true;
         }
-        return (support.getBlock() instanceof SlabBlock || support.getBlock() instanceof StairBlock)
-                && !support.getCollisionShape(level, belowPos).isEmpty();
+        // 排除栅栏/墙/栅栏门（碰撞高于 1 格）与堆肥桶/炼药锅（掉进内部深凹槽易卡住）
+        if (support.is(BlockTags.FENCES) || support.is(BlockTags.WALLS) || support.is(BlockTags.FENCE_GATES)
+                || support.is(Blocks.COMPOSTER) || support.is(BlockTags.CAULDRONS)) {
+            return false;
+        }
+        VoxelShape shape = support.getCollisionShape(level, belowPos);
+        if (shape.isEmpty()) return false;
+        // 兼容箱子(0.875)、漏斗(1.0 顶缘非完整面)、关闭顶层活板门、下半砖(0.5)、楼梯、灵魂沙、
+        // 泥巴、耕地/土径、床、附魔台等非完整实心但有足够宽支撑面的方块；
+        // 排除打开的活板门/玻璃板/铁栏杆/末地烛（横向 < 0.5）与过矮装饰（< 0.5）。
+        double maxY = shape.max(Direction.Axis.Y);
+        if (maxY < 0.5 - 1e-4 || maxY > 1.0 + 1e-4) return false;
+        double sizeX = shape.max(Direction.Axis.X) - shape.min(Direction.Axis.X);
+        double sizeZ = shape.max(Direction.Axis.Z) - shape.min(Direction.Axis.Z);
+        return sizeX >= 0.5 && sizeZ >= 0.5;
     }
 
-    /** 计算站立格脚下的实际支撑顶面世界 Y 坐标（用于拦截下半砖到整格的 1.5 格不可能跳跃）。 */
+    /** 计算站立格脚下的实际支撑顶面世界 Y 坐标（用于拦截下半砖到整格的 1.5 格不可能跳跃与箱子/漏斗平滑通行）。 */
     public static double surfaceTopY(ServerLevel level, BlockPos feet) {
+        if (level.isLoaded(feet)) {
+            VoxelShape feetShape = level.getBlockState(feet).getCollisionShape(level, feet);
+            if (!feetShape.isEmpty() && feetShape.max(Direction.Axis.Y) <= 0.5) {
+                return feet.getY() + feetShape.max(Direction.Axis.Y);
+            }
+        }
         BlockPos belowPos = feet.below();
         if (!level.isLoaded(belowPos)) return feet.getY();
-        var shape = level.getBlockState(belowPos).getCollisionShape(level, belowPos);
+        VoxelShape shape = level.getBlockState(belowPos).getCollisionShape(level, belowPos);
         if (shape.isEmpty()) return feet.getY();
         return belowPos.getY() + shape.max(Direction.Axis.Y);
     }

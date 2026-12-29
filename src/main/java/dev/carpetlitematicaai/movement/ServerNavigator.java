@@ -238,7 +238,7 @@ public final class ServerNavigator {
         double dx = player.getX() - (next.getX() + 0.5);
         double dz = player.getZ() - (next.getZ() + 0.5);
         double horizontalSq = dx * dx + dz * dz;
-        BlockPos feet = BlockPos.containing(player.getX(), player.getY(), player.getZ());
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.25, player.getZ());
         int feetY = feet.getY();
         boolean narrowNow = ServerPathfinder.isNarrowSpace(level, feet)
                 || ServerPathfinder.isNarrowSpace(level, next);
@@ -276,7 +276,8 @@ public final class ServerNavigator {
             return tickScaffoldDescent(level, goal, mode);
         }
 
-        boolean needsJump = next.getY() > feetY && player.getY() < next.getY() - 0.05;
+        double nextSurfaceY = ServerPathfinder.surfaceTopY(level, next);
+        boolean needsJump = next.getY() > feetY && nextSurfaceY - player.getY() > 0.55;
         BlockPos previous = index > 0 && index - 1 < path.size() ? path.get(index - 1) : null;
         int parkourGap = previous == null ? 0 : ServerPathfinder.parkourGap(previous, next);
         boolean needsParkourJump = parkourGap > 0 && next.getY() == feetY;
@@ -764,6 +765,7 @@ public final class ServerNavigator {
 
     private boolean recompute(ServerLevel level, BlockPos goal, Mode mode) {
         lastRecomputeBudgetLimited = false;
+        ServerPathfinder.clearLastSearchBudgetLimited();
         if (repathCooldown > 0) return false;
         BlockPos start = ServerPathfinder.resolveStandableFeet(level,
                 player.getX(), player.getY(), player.getZ(), true);
